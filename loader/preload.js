@@ -6,6 +6,8 @@ const LOG_PATH = require('path').join(require('os').tmpdir(), 'ymwp-preload.log'
 function logstep(msg) {
   try { require('fs').appendFileSync(LOG_PATH, `[${new Date().toISOString()}] ${msg}\n`); } catch {}
 }
+// модули мода (wescene/visualizer) пишут в тот же лог
+try { window.__ymwpLog = logstep; } catch (e) {}
 logstep('preload start, url=' + (typeof location !== 'undefined' ? location.href : 'n/a'));
 
 const { ipcRenderer, contextBridge } = require('electron');
@@ -48,26 +50,27 @@ function applyPlayback() {
   if (video.paused) video.play().catch(() => {});
 }
 
-// ---------- 4. Инъекция видеоплеера ----------
-// Флаг защищает от гонки DOMContentLoaded + MutationObserver (иначе два видео)
+// ---------- 4. Инъекция обоев ----------
+// Два типа обоев: обычное видео (как раньше) и сцена Wallpaper Engine
+// (canvas-рендер из loader/wescene.js).
 let injecting = false;
+let sceneMod = null;
+let visualizerMod = null;
+try { sceneMod = require('./wescene.js'); } catch (e) { logstep('wescene require FAILED: ' + (e && e.stack || e)); }
+try { visualizerMod = require('./visualizer.js'); } catch (e) { logstep('visualizer require FAILED: ' + (e && e.stack || e)); }
+// Перехват Web Audio страницы ставим ДО её скриптов — иначе AudioContext
+// Яндекс Музыки создастся раньше и отвод звука не поймает граф.
+if (visualizerMod) {
+  try { visualizerMod.initAudioTap(); } catch (e) { logstep('audio tap init FAILED: ' + (e && e.stack || e)); }
+}
 
-async function inject() {
-  if (injecting) return;
-  if (!document.body || document.getElementById('ym-live-wallpaper')) return;
-  if (location.href.startsWith('chrome-error')) return; // страница ошибки — не внедряем
-  injecting = true;
-  logstep('inject() start, url=' + location.href);
-  try {
-    const cfg = await ipcRenderer.invoke('ymwp:get-config');
-    const userCss = await ipcRenderer.invoke('ymwp:get-user-css');
-    const brightness = Math.max(0, Math.min(1, 1 - (cfg.dim ?? 0.35)));
-
-    const style = document.createElement('style');
-    style.id = 'ym-live-wallpaper-style';
-    // z-index:-1 в Chromium уходит под фон webContents, поэтому «бутерброд»:
-    // видео на z=0, корневые контейнеры приложения поднимаем на z=1.
-    style.textContent = `
+function ensureWallpaperCss(cfg) {
+  if (document.getElementById('ym-live-wallpaper-style')) return;
+  if (!document.body) return;
+  const brightness = Math.max(0, Math.min(1, 1 - (cfg.dim ?? 0.35)));
+  const style = document.createElement('style');
+  style.id = 'ym-live-wallpaper-style';
+  style.textContent = `
 #ym-live-wallpaper{
   position:fixed !important;
   inset:0 !important;
@@ -85,9 +88,7 @@ html,body{
   background-image:none !important;
   background-color:transparent !important;
 }
-/* Чёрный вырез при запуске: убираем сплэш-скрин НАСОВСЕМ.
-   Раньше гасили только фон — но элемент мог рисовать рамку/градиент
-   на псевдоэлементах. display:none гарантированно убирает его из потока. */
+/* Чёрный вырез при запуске: убираем сплэш-скрин НАСОВСЕМ. */
 [class*="SplashScreen"]{
   display:none !important;
   opacity:0 !important;
@@ -103,7 +104,7 @@ html,body{
 }
 [class*="SplashScreen"]::before,
 [class*="SplashScreen"]::after{ display:none !important; }
-/* Экран и корень — прозрачные, чтобы видео было видно с первого кадра */
+/* Экран и корень — прозрачные, чтобы обои было видно с первого кадра */
 html,body,#root{
   background:transparent !important;
   background-color:transparent !important;
@@ -141,57 +142,84 @@ html,body,#root{
   background-color:transparent !important;
   background-image:none !important;
 }
-/* body > * с z-index:1 РАНЬШЕ ломал стеклянные панели и цвет иконок:
-   любой дочерний контейнер получал свой stacking context. Видео и так
-   на z-index:0, а интерфейс лежит выше него по порядку документа. */
-${userCss || ''}`;
-    document.head.appendChild(style);
+${window.__ymwpUserCss || ''}`;
+  document.head.appendChild(style);
+}
 
-    video = document.createElement('video');
-    video.id = 'ym-live-wallpaper';
-    video.loop = true;                 // бесконечный цикл
-    video.autoplay = true;
-    video.playsInline = true;
-    video.muted = !(cfg.volume > 0);   // muted обязателен для autoplay
-    if (cfg.volume > 0) video.volume = Math.min(1, cfg.volume);
-    video.setAttribute('disablepictureinpicture', '');
-    // ?t= — сброс кэша при смене файла
-    video.src = 'ymwp://wallpaper/current?t=' + Date.now();
-    video.addEventListener('error', () => logstep('video error: ' + (video.error && video.error.code + '/' + video.error.message)));
-    video.addEventListener('playing', () => logstep('video playing'));
+async function inject() {
+  if (injecting) return;
+  if (!document.body) return;
+  if (document.getElementById('ym-live-wallpaper') ||
+      document.getElementById('ymwp-scene-canvas')) return;
+  if (location.href.startsWith('chrome-error')) return; // страница ошибки — не внедряем
+  injecting = true;
+  logstep('inject() start, url=' + location.href);
+  try {
+    const cfg = await ipcRenderer.invoke('ymwp:get-config');
+    const userCss = await ipcRenderer.invoke('ymwp:get-user-css');
+    try { window.__ymwpUserCss = userCss || ''; } catch (e) {}
+    ensureWallpaperCss(cfg);
 
-    document.body.prepend(video);
-    applyPlayback();
-
-    // Контрольный замер: что реально получилось
-    setTimeout(() => {
-      try {
-        const v = document.getElementById('ym-live-wallpaper');
-        if (!v) { logstep('CHECK: видео исчезло из DOM!'); return; }
-        const cs = getComputedStyle(v);
-        const r = v.getBoundingClientRect();
-        logstep(`CHECK video: ${Math.round(r.width)}x${Math.round(r.height)} z=${cs.zIndex} paused=${v.paused} videoW=${v.videoWidth}`);
-
-        // Кто рисует чёрное: ВСЕ крупные элементы с любой непрозрачной заливкой
-        const suspects = [];
-        for (const el of document.querySelectorAll('*')) {
-          const r = el.getBoundingClientRect();
-          if (r.width * r.height < innerWidth * innerHeight * 0.3) continue;
-          const s = getComputedStyle(el);
-          const bg = s.backgroundColor;
-          const img = s.backgroundImage;
-          const sh = s.boxShadow;
-          const opaque = (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') ||
-                         (img && img !== 'none') ||
-                         (sh && sh !== 'none');
-          if (opaque) {
-            suspects.push(`${el.tagName} cls="${String(el.className).slice(0, 60)}" ${Math.round(r.width)}x${Math.round(r.height)}@${Math.round(r.left)},${Math.round(r.top)} bg=${bg} img=${String(img).slice(0, 50)} shadow=${String(sh).slice(0, 50)}`);
-          }
-          if (suspects.length >= 15) break;
+    const isScene = cfg && cfg.wallpaperType === 'scene' && cfg.scene && cfg.scene.id;
+    if (isScene) {
+      if (!sceneMod) { logstep('scene: модуль не загружен'); return; }
+      const res = await sceneMod.mount(cfg.scene.id, {
+        settings: {
+          parallax: 100, opacity: 100, zoom: 1, sound: 100,
+          particles: true
         }
-        logstep('large painted elements:\n' + (suspects.join('\n') || '(нет)'));
-      } catch (e) { logstep('check failed: ' + e.message); }
-    }, 3000);
+      });
+      logstep('scene mount: ' + JSON.stringify(res));
+    } else {
+      const brightness = Math.max(0, Math.min(1, 1 - (cfg.dim ?? 0.35)));
+      video = document.createElement('video');
+      video.id = 'ym-live-wallpaper';
+      video.loop = true;                 // бесконечный цикл
+      video.autoplay = true;
+      video.playsInline = true;
+      video.muted = !(cfg.volume > 0);   // muted обязателен для autoplay
+      if (cfg.volume > 0) video.volume = Math.min(1, cfg.volume);
+      video.setAttribute('disablepictureinpicture', '');
+      // ?t= — сброс кэша при смене файла
+      video.src = 'ymwp://wallpaper/current?t=' + Date.now();
+      video.style.zIndex = '0';
+      video.addEventListener('error', () => logstep('video error: ' + (video.error && video.error.code + '/' + video.error.message)));
+      video.addEventListener('playing', () => logstep('video playing'));
+      void brightness;
+
+      document.body.prepend(video);
+      applyPlayback();
+
+      // Контрольный замер: что реально получилось
+      setTimeout(() => {
+        try {
+          const v = document.getElementById('ym-live-wallpaper');
+          if (!v) { logstep('CHECK: видео исчезло из DOM!'); return; }
+          const cs = getComputedStyle(v);
+          const r = v.getBoundingClientRect();
+          logstep(`CHECK video: ${Math.round(r.width)}x${Math.round(r.height)} z=${cs.zIndex} paused=${v.paused} videoW=${v.videoWidth}`);
+
+          // Кто рисует чёрное: ВСЕ крупные элементы с любой непрозрачной заливкой
+          const suspects = [];
+          for (const el of document.querySelectorAll('*')) {
+            const r = el.getBoundingClientRect();
+            if (r.width * r.height < innerWidth * innerHeight * 0.3) continue;
+            const s = getComputedStyle(el);
+            const bg = s.backgroundColor;
+            const img = s.backgroundImage;
+            const sh = s.boxShadow;
+            const opaque = (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') ||
+                           (img && img !== 'none') ||
+                           (sh && sh !== 'none');
+            if (opaque) {
+              suspects.push(`${el.tagName} cls="${String(el.className).slice(0, 60)}" ${Math.round(r.width)}x${Math.round(r.height)}@${Math.round(r.left)},${Math.round(r.top)} bg=${bg} img=${String(img).slice(0, 50)} shadow=${String(sh).slice(0, 50)}`);
+            }
+            if (suspects.length >= 15) break;
+          }
+          logstep('large painted elements:\n' + (suspects.join('\n') || '(нет)'));
+        } catch (e) { logstep('check failed: ' + e.message); }
+      }, 3000);
+    }
   } catch (e) {
     logstep('inject FAILED: ' + (e && e.stack || e));
   } finally {
@@ -202,7 +230,8 @@ ${userCss || ''}`;
 // Полный сброс и повторная инъекция (используется и reload-ом, и observer-ом)
 function reinject(reason) {
   logstep('reinject: ' + reason);
-  document.querySelectorAll('#ym-live-wallpaper, #ym-live-wallpaper-style')
+  try { if (sceneMod) sceneMod.unmount(); } catch (e) {}
+  document.querySelectorAll('#ym-live-wallpaper, #ym-live-wallpaper-style, #ymwp-scene-canvas')
     .forEach(el => el.remove());
   video = null;
   inject();
@@ -212,7 +241,8 @@ function reinject(reason) {
 function watchDom() {
   if (!document.body) return;
   new MutationObserver(() => {
-    if (!document.getElementById('ym-live-wallpaper') && !injecting) inject();
+    if (!document.getElementById('ym-live-wallpaper') &&
+        !document.getElementById('ymwp-scene-canvas') && !injecting) inject();
   }).observe(document.body, { childList: true });
 }
 
@@ -253,7 +283,7 @@ document.addEventListener('pointerdown', () => applyPlayback(), { once: true });
 
 // ============ YM Live Wallpaper: панель настроек интерфейса ============
 // Подключается отдельным модулем и рисует свой DOM. Ничего из логики обоев
-// выше не меняет: инъекция видео, пауза и перерисовка работают как раньше.
+// выше не меняет: инъекция обоев, пауза и перерисовка работают как раньше.
 let settingsMod = null;
 try {
   settingsMod = require('./settings.js');
@@ -267,8 +297,23 @@ ipcRenderer.on('ymwp:open-settings', () => {
   try { if (settingsMod) settingsMod.open(); } catch (e) { logstep('open settings: ' + e.message); }
 });
 
-// Применить сохранённые настройки, когда видео уже внедрено
+// Применить сохранённые настройки, когда обои уже внедрены.
+// applyToDom из settings.js заодно запускает визуализатор и обновляет сцену.
 setTimeout(() => {
-  try { if (settingsMod) settingsMod.applyToDom(settingsMod.readSettings()); }
+  try {
+    if (settingsMod) {
+      const s = settingsMod.readSettings();
+      settingsMod.applyToDom(s);
+      if (sceneMod && s && s.sceneParticles === false) sceneMod.applySettings(s);
+    }
+  }
   catch (e) { logstep('apply settings: ' + e.message); }
-}, 2000);
+}, 1500);
+
+// Захват звука (getDisplayMedia / AudioContext) требует жеста пользователя.
+// Первый клик в приложении — повторяем запуск, если режим уже включён.
+document.addEventListener('pointerdown', () => {
+  try {
+    if (visualizerMod) visualizerMod.applySettings(settingsMod ? settingsMod.readSettings() : {});
+  } catch (e) { logstep('visualizer retry: ' + e.message); }
+}, { once: true, capture: true });

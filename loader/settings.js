@@ -14,6 +14,12 @@ function logstep(msg) {
 
 const { ipcRenderer } = require('electron');
 
+// Модули мода: визуализатор и рендер сцен Wallpaper Engine.
+let visualizer = null;
+let wescene = null;
+try { visualizer = require('./visualizer.js'); } catch (e) { logstep('visualizer require failed: ' + e.message); }
+try { wescene = require('./wescene.js'); } catch (e) { logstep('wescene require failed: ' + e.message); }
+
 const MOD_DIR = path.join(
   process.env.APPDATA ||
   (process.platform === 'darwin'
@@ -22,6 +28,11 @@ const MOD_DIR = path.join(
   'ym-live-wallpaper'
 );
 const SETTINGS_PATH = path.join(MOD_DIR, 'settings.json');
+
+const VIS_STYLE_KEYS = (visualizer && visualizer.STYLE_KEYS) || [
+  'bars', 'lateral', 'splash', 'waves', 'particles',
+  'radial', 'rings', 'barsBottom', 'grid', 'spectrumCircle'
+];
 
 // ---------- Схема ----------
 // По умолчанию все подложки = 0, то есть панели полностью прозрачные.
@@ -43,7 +54,34 @@ const DEFAULTS = {
   // Интерфейс
   iconScale: 100, rowGap: 0,
   grayscale: 0, sepia: 0, invert: false, hideScrollbars: false, smoothScroll: true,
+
+  // --- Сцена Wallpaper Engine ---
+  sceneParallax: 100, sceneOpacity: 100, sceneZoom: 100, sceneSound: 0, sceneParticles: true,
+
+  // --- Аудио-визуализатор ---
+  enabled: true,
+  captureMode: 'off',            // off | system | app
+  colorMode: 'palette',          // palette | auto | custom
+  paletteIndex: 0,
+  customColor: '#ffcc00',
+  barsVariant: 'classic',        // classic | mirrored | rounded
+  thickness: 6,
+  sensitivity: 50,
+  smoothing: 50,
+  speed: 1,
+  reflection: false,
+  decay: 30,
+  position: 'bottom',            // top | center | bottom | custom
+  posX: 50, posY: 80,
+  size: 100,
+  opacity: 100,
+  rotation: 0,
+  layerMode: 'over',             // over | instead
+  visualBlur: 0
 };
+// стили включены/выключены
+for (const k of VIS_STYLE_KEYS) DEFAULTS['vis_' + k] = (k === 'bars');
+
 
 const TABS = [
   {
@@ -173,16 +211,96 @@ const TABS = [
       { key: 'hideSplash', type: 'bool', label: 'Прятать чёрный сплэш' },
       { key: 'textShadow', type: 'bool', label: 'Тень у текста' }
     ]
+  },
+  {
+    id: 'vis', label: 'Визуализатор', items: [
+      {
+        key: 'captureMode', type: 'select', label: 'Захват звука',
+        hint: 'Система — всё, что играет на ПК. Музыка — только плеер Яндекс Музыки.',
+        options: [
+          { value: 'off', label: 'Выключен' },
+          { value: 'system', label: 'Системный звук (весь ПК)' },
+          { value: 'app', label: 'Только Яндекс Музыка' }
+        ]
+      },
+      { type: 'visstatus' },
+      { type: 'styles' },
+      {
+        key: 'barsVariant', type: 'select', label: 'Вид Audio Bars',
+        options: [
+          { value: 'classic', label: 'Classic' },
+          { value: 'mirrored', label: 'Mirrored' },
+          { value: 'rounded', label: 'Rounded' }
+        ]
+      },
+      {
+        key: 'colorMode', type: 'select', label: 'Цвет',
+        options: [
+          { value: 'palette', label: 'Палитра (пресеты)' },
+          { value: 'auto', label: 'Авто из музыки' },
+          { value: 'custom', label: 'Свой цвет (hex)' }
+        ]
+      },
+      {
+        key: 'paletteIndex', type: 'select', label: 'Палитра',
+        options: (visualizer ? visualizer.PALETTES : ['Яндекс', 'Неон', 'Огонь', 'Лёд', 'Закат', 'Кислота', 'Радуга', 'Моно'])
+          .map((n, i) => ({ value: i, label: n }))
+      },
+      { key: 'customColor', type: 'color', label: 'Свой цвет' },
+      { key: 'thickness', type: 'range', min: 1, max: 50, step: 1, label: 'Толщина', unit: ' px' },
+      { key: 'sensitivity', type: 'range', min: 1, max: 100, step: 1, label: 'Чувствительность', unit: '%' },
+      { key: 'smoothing', type: 'range', min: 0, max: 100, step: 1, label: 'Сглаживание', unit: '%' },
+      { key: 'speed', type: 'range', min: 0.1, max: 3, step: 0.1, label: 'Скорость', unit: 'x' },
+      { key: 'decay', type: 'range', min: 0, max: 100, step: 1, label: 'Затухание', unit: '%' },
+      { key: 'reflection', type: 'bool', label: 'Отражение' },
+      {
+        key: 'position', type: 'select', label: 'Положение',
+        options: [
+          { value: 'top', label: 'Верх' },
+          { value: 'center', label: 'Центр' },
+          { value: 'bottom', label: 'Низ' },
+          { value: 'custom', label: 'Свои координаты' }
+        ]
+      },
+      { key: 'posX', type: 'range', min: 0, max: 100, step: 1, label: 'Положение X', unit: '%' },
+      { key: 'posY', type: 'range', min: 0, max: 100, step: 1, label: 'Положение Y', unit: '%' },
+      { key: 'size', type: 'range', min: 10, max: 200, step: 1, label: 'Размер', unit: '%' },
+      { key: 'opacity', type: 'range', min: 0, max: 100, step: 1, label: 'Прозрачность', unit: '%' },
+      { key: 'rotation', type: 'range', min: 0, max: 360, step: 1, label: 'Поворот', unit: '°' },
+      { key: 'visualBlur', type: 'range', min: 0, max: 40, step: 1, label: 'Размытие', unit: ' px' },
+      {
+        key: 'layerMode', type: 'select', label: 'Слой',
+        options: [
+          { value: 'over', label: 'Поверх обоев (под интерфейсом)' },
+          { value: 'instead', label: 'Вместо обоев' }
+        ]
+      }
+    ]
+  },
+  {
+    id: 'we', label: 'Сцены WE', items: [
+      { type: 'we' }
+    ]
+  },
+  {
+    id: 'scene', label: 'Сцена', items: [
+      { key: 'sceneParallax', type: 'range', min: 0, max: 200, step: 5, label: 'Параллакс от мыши', unit: '%' },
+      { key: 'sceneZoom', type: 'range', min: 80, max: 140, step: 5, label: 'Масштаб сцены', unit: '%' },
+      { key: 'sceneOpacity', type: 'range', min: 10, max: 100, step: 5, label: 'Яркость слоёв', unit: '%' },
+      { key: 'sceneSound', type: 'range', min: 0, max: 100, step: 5, label: 'Звук сцены', unit: '%' },
+      { key: 'sceneParticles', type: 'bool', label: 'Частицы сцены' }
+    ]
   }
 ];
 
 const KEYS = [];
 for (const t of TABS) for (const it of t.items) if (it.key) KEYS.push(it.key);
+for (const k of VIS_STYLE_KEYS) KEYS.push('vis_' + k);
 
 function readSettings() {
   const out = { ...DEFAULTS };
   try {
-    const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8').replace(/^\uFEFF/, ''));
     for (const k of KEYS) if (raw[k] !== undefined) out[k] = raw[k];
   } catch {}
   return out;
@@ -381,6 +499,11 @@ ${s.hideSplash ? `
   try {
     hideCarousel(s.hideMainContent);
   } catch (e) { logstep('carousel hide failed: ' + e.message); }
+
+  // --- визуализатор и сцена Wallpaper Engine ---
+  try { if (wescene) wescene.applySettings(s); } catch (e) { logstep('wescene apply: ' + e.message); }
+  try { if (visualizer) visualizer.applySettings(s); } catch (e) { logstep('visualizer apply: ' + e.message); }
+
   logstep('applyToDom ok');
 }
 
@@ -431,10 +554,53 @@ function buildHtml(s, activeTab) {
     if (it.action === 'pick') {
       return `<button class="ymwp-pick" data-action="pick">${it.label}</button>`;
     }
+    if (it.type === 'visstatus') {
+      return `<div class="ymwp-row ympw-status-row">
+        <div class="ymwp-label">Состояние захвата</div>
+        <div class="ymwp-status" data-visstatus>—</div>
+        <button class="ymwp-mini" data-action="vis-test">Проверить звук</button>
+      </div>`;
+    }
+    if (it.type === 'styles') {
+      const items = (visualizer ? visualizer.STYLES : [
+        { key: 'bars', label: 'Audio Bars' }, { key: 'lateral', label: 'Lateral Stereo' },
+        { key: 'splash', label: 'Splash' }, { key: 'waves', label: 'Waves' },
+        { key: 'particles', label: 'Particles' }, { key: 'radial', label: 'Radial' },
+        { key: 'rings', label: 'Rings' }, { key: 'barsBottom', label: 'Bars Bottom' },
+        { key: 'grid', label: 'Grid' }, { key: 'spectrumCircle', label: 'Spectrum Circle' }
+      ]).map(st => `<label class="ymwp-chip${s['vis_' + st.key] ? ' is-on' : ''}">
+          <input type="checkbox" data-key="vis_${st.key}" data-type="bool" ${s['vis_' + st.key] ? 'checked' : ''}>
+          <span>${st.label}</span>
+        </label>`).join('');
+      return `<div class="ymwp-row ympw-styles-row">
+        <div class="ymwp-row-top"><span>Стили (можно все сразу)</span><output>10</output></div>
+        <div class="ymwp-chips">${items}</div>
+      </div>`;
+    }
+    if (it.type === 'color') {
+      const val = /^#[0-9a-f]{3,8}$/i.test(String(s[it.key])) ? String(s[it.key]) : '#ffcc00';
+      return `<div class="ymwp-row ympw-toggle-row">
+        <div class="ymwp-label">${it.label}</div>
+        <div class="ymwp-color-wrap">
+          <input type="color" data-key="${it.key}" data-type="color" value="${val}">
+          <input type="text" class="ymwp-hex" data-key="${it.key}" data-type="text" value="${val}" maxlength="7">
+        </div>
+      </div>`;
+    }
+    if (it.type === 'we') {
+      return `<div class="ymwp-we" data-welist>
+        <div class="ymwp-we-head">
+          <button class="ymwp-pick" data-action="we-refresh">Найти обои Wallpaper Engine</button>
+          <button class="ymwp-mini" data-action="we-import-path">Импорт из .pkg / папки…</button>
+        </div>
+        <div class="ymwp-we-body"><div class="ymwp-we-info">Нажмите «Найти обои» — покажу установленные обои из Steam Workshop.</div></div>
+      </div>`;
+    }
     if (it.type === 'range') {
       const shown = it.scale ? Math.round(Number(s[it.key]) * it.scale) : s[it.key];
       return `<div class="ymwp-row">
         <div class="ymwp-row-top"><span>${it.label}</span><output>${shown}${it.unit || ''}</output></div>
+        ${it.hint ? `<div class="ymwp-hint">${it.hint}</div>` : ''}
         <input type="range" data-key="${it.key}" data-type="range"
                min="${it.min}" max="${it.max}" step="${it.step}" value="${s[it.key]}">
       </div>`;
@@ -478,10 +644,11 @@ function buildHtml(s, activeTab) {
     }
     if (it.type === 'select') {
       const opts = it.options.map(o =>
-        `<option value="${o.value}"${s[it.key] === o.value ? ' selected' : ''}>${o.label}</option>`
+        `<option value="${o.value}"${String(s[it.key]) === String(o.value) ? ' selected' : ''}>${o.label}</option>`
       ).join('');
       return `<div class="ymwp-row">
         <div class="ymwp-label">${it.label}</div>
+        ${it.hint ? `<div class="ymwp-hint">${it.hint}</div>` : ''}
         <select class="ymwp-select" data-key="${it.key}" data-type="select">${opts}</select>
       </div>`;
     }
@@ -511,7 +678,7 @@ function buildHtml(s, activeTab) {
 const PANEL_CSS = `
 #ymwp-overlay{position:fixed;inset:0;z-index:2147483000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.35);backdrop-filter:blur(6px);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 #ymwp-overlay.open{display:flex}
-.ymwp-panel{width:min(420px,92vw);max-height:82vh;display:flex;flex-direction:column;background:rgba(18,20,26,.94);backdrop-filter:blur(30px) saturate(130%);border:1px solid rgba(255,255,255,.1);border-radius:20px;box-shadow:0 30px 80px rgba(0,0,0,.55);color:#fff;overflow:hidden}
+.ymwp-panel{width:min(520px,95vw);max-height:82vh;display:flex;flex-direction:column;background:rgba(18,20,26,.94);backdrop-filter:blur(30px) saturate(130%);border:1px solid rgba(255,255,255,.1);border-radius:20px;box-shadow:0 30px 80px rgba(0,0,0,.55);color:#fff;overflow:hidden}
 .ymwp-panel header{display:flex;justify-content:space-between;align-items:flex-start;padding:18px 20px 14px}
 .ymwp-title{font-size:17px;font-weight:700}
 .ymwp-ver{font-size:11px;opacity:.4;margin-top:2px}
@@ -565,22 +732,89 @@ const PANEL_CSS = `
 .ymwp-fi-sub{font-size:13px;opacity:.55;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ymwp-fi-name{font-size:10.5px;opacity:.4;display:block;margin-top:3px;
   font-family:system-ui,sans-serif;letter-spacing:.02em;text-transform:uppercase}
-/* плавающая кнопка настроек в сайдбаре */
+/* плавающая кнопка настроек в сайдбаре.
+   ВАЖНО: все свойства с !important. Причина бага «первый запуск — белая
+   шестерёнка»: Яндекс Музыка сразу после загрузки применяет свои правила
+   (в т.ч. для кнопок и SVG: color/fill/stroke), и они перебивали наши
+   стили до первого клика. Клик вызывал перерисовку DOM и стиль
+   восстанавливался. !important фиксирует вид с первого кадра. */
 #ymwp-gear{
-  position:fixed;z-index:999999;
+  position:fixed;
+  z-index:999999 !important;
   width:28px;height:28px;border-radius:8px;
   display:flex;align-items:center;justify-content:center;
-  background:rgba(255,255,255,.07);
-  border:1px solid rgba(255,255,255,.1);
-  color:rgba(255,255,255,.65);
+  background:rgba(255,255,255,.07) !important;
+  background-image:none !important;
+  border:1px solid rgba(255,255,255,.1) !important;
+  color:rgba(255,255,255,.65) !important;
+  box-shadow:none !important;
   cursor:pointer;padding:0;
+  opacity:1 !important;
   transition:background-color .15s, color .15s, transform .15s;
 }
 #ymwp-gear:hover{
-  background:rgba(255,255,255,.16);
-  color:#fff;
+  background:rgba(255,255,255,.16) !important;
+  color:#fff !important;
   transform:rotate(25deg);
 }
+#ymwp-gear svg{
+  stroke:currentColor !important;
+  fill:none !important;
+  color:inherit !important;
+}
+#ymwp-gear svg *{
+  stroke:currentColor !important;
+  fill:none !important;
+}
+/* ---------- вкладка «Визуализатор» ---------- */
+.ymwp-hint{font-size:11px;opacity:.5;margin:-2px 0 6px;line-height:1.35}
+.ymwp-status{font-size:12px;opacity:.75;padding:6px 0}
+.ymwp-mini{background:rgba(255,255,255,.1);color:#fff;border:0;padding:6px 11px;border-radius:8px;
+  font-size:12px;font-family:inherit;cursor:pointer;white-space:nowrap}
+.ymwp-mini:hover{background:rgba(255,255,255,.2)}
+.ymwp-mini:disabled{opacity:.5;cursor:default}
+.ymwp-mini.is-primary{background:#ffcc00;color:#111;font-weight:600}
+.ymwp-mini.is-primary:hover{filter:brightness(1.08);background:#ffcc00}
+.ymwp-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.ymwp-chip{display:inline-flex;align-items:center;gap:5px;padding:6px 9px;border-radius:9px;
+  background:rgba(255,255,255,.07);font-size:11.5px;cursor:pointer;border:1px solid transparent;user-select:none}
+.ymwp-chip input{display:none}
+.ymwp-chip.is-on{background:rgba(255,204,0,.18);border-color:rgba(255,204,0,.5);color:#fff}
+.ymwp-color-wrap{display:flex;align-items:center;gap:8px}
+.ymwp-color-wrap input[type=color]{width:34px;height:26px;border:0;background:none;padding:0;cursor:pointer}
+.ymwp-hex{width:82px;background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.12);
+  border-radius:8px;padding:5px 8px;font-size:12px;font-family:ui-monospace,Consolas,monospace}
+/* ---------- вкладка «Сцены WE» ---------- */
+.ymwp-we-head{display:flex;gap:8px;margin:6px 0 10px;flex-wrap:wrap}
+.ymwp-we-head .ymwp-pick{margin:0;flex:1;min-width:180px}
+.ymwp-we-search{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+.ymwp-search-input{flex:1;min-width:140px;background:rgba(255,255,255,.08);color:#fff;
+  border:1px solid rgba(255,255,255,.12);border-radius:9px;padding:8px 11px;font-size:12.5px;font-family:inherit}
+.ymwp-we-tabs{display:flex;gap:4px}
+.ymwp-we-tabs .ymwp-tab{padding:6px 9px;font-size:11.5px}
+.ymwp-we-section{margin-bottom:14px}
+.ymwp-we-sect-title{font-size:11px;text-transform:uppercase;letter-spacing:.06em;opacity:.45;margin:8px 0 8px}
+.ymwp-we-card{display:flex;align-items:center;gap:10px;padding:7px;border-radius:11px;
+  background:rgba(255,255,255,.045);margin-bottom:6px}
+.ymwp-we-card:hover{background:rgba(255,255,255,.08)}
+.ymwp-thumb{width:74px;height:42px;object-fit:cover;border-radius:7px;flex-shrink:0;background:#000}
+.ymwp-thumb-empty{display:flex;align-items:center;justify-content:center;font-size:11px;opacity:.5;
+  background:rgba(255,255,255,.08)}
+.ymwp-we-meta{flex:1;min-width:0}
+.ymwp-we-title{font-size:12.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ymwp-we-sub{font-size:10.5px;opacity:.5;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ymwp-we-actions{display:flex;gap:5px;flex-shrink:0;flex-direction:column}
+.ymwp-badge{font-size:9.5px;text-transform:uppercase;letter-spacing:.04em;padding:1px 5px;border-radius:5px;
+  background:rgba(255,255,255,.12)}
+.ymwp-badge.is-on{background:rgba(52,199,89,.28)}
+.ymwp-badge.is-off{background:rgba(255,59,48,.28)}
+.ymwp-we-info{font-size:11.5px;opacity:.6;line-height:1.4;padding:6px 2px}
+.ymwp-we-note{margin-top:6px;padding:9px 10px;background:rgba(255,255,255,.04);border-radius:10px;opacity:.55}
+#ymwp-toast{position:fixed;left:50%;bottom:38px;transform:translate(-50%,20px);z-index:2147483600;
+  background:rgba(20,22,28,.96);color:#fff;border:1px solid rgba(255,255,255,.14);
+  padding:11px 18px;border-radius:12px;font-size:13px;font-family:system-ui,"Segoe UI",sans-serif;
+  box-shadow:0 16px 40px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
+#ymwp-toast.show{opacity:1;transform:translate(-50%,0)}
 `;
 
 // ---------- Монтаж ----------
@@ -650,13 +884,43 @@ function mount() {
       return;
     }
 
-    const t = e.target.closest('[data-action],[data-tab]');
+    const t = e.target.closest('[data-action],[data-tab],[data-we]');
     if (!t) return;
     const tabId = t.getAttribute('data-tab');
-    if (tabId) { currentTab = tabId; renderInto(holder); return; }
+    if (tabId) {
+      currentTab = tabId;
+      renderInto(holder);
+      if (tabId === 'we') setTimeout(loadWePanel, 30);
+      if (tabId === 'vis') setTimeout(updateVisStatus, 60);
+      return;
+    }
+    const weAction = t.getAttribute('data-we');
+    if (weAction) return handleWeAction(weAction, t);
     const action = t.getAttribute('data-action');
     if (action === 'close') return close();
     if (action === 'reset') return resetAll();
+    if (action === 'vis-test') return updateVisStatus(true);
+    if (action === 'we-refresh') { loadWePanel(true); return; }
+    if (action === 'we-import-path') {
+      t.disabled = true;
+      const orig = t.textContent;
+      t.textContent = 'Импорт…';
+      ipcRenderer.invoke('ymwp:we-import-path').then((res) => {
+        t.disabled = false;
+        t.textContent = orig;
+        if (res && res.ok) {
+          showToast(res.kind === 'scene'
+            ? 'Сцена установлена: ' + (res.title || res.id)
+            : 'Видео-обои установлены');
+          loadWePanel();
+        } else if (res && res.error) showToast('Ошибка: ' + res.error);
+      }).catch((err) => {
+        t.disabled = false;
+        t.textContent = orig;
+        showToast('Ошибка: ' + err.message);
+      });
+      return;
+    }
     if (action === 'pick') {
       // Показываем статус: большое видео пережимается в 1080p, это не мгновенно.
       const btn = e.target.closest('.ymwp-pick');
@@ -690,7 +954,20 @@ function mount() {
     const cur = readSettings();
     if (type === 'bool') cur[key] = !!el.checked;
     else if (type === 'range') cur[key] = Number(el.value);
-    else cur[key] = el.value;
+    else if (type === 'color') {
+      cur[key] = el.value;
+      // синхронизируем hex-поле рядом
+      const hex = el.parentElement && el.parentElement.querySelector('.ymwp-hex');
+      if (hex) hex.value = el.value;
+    } else if (type === 'text') {
+      const v = String(el.value || '').trim();
+      if (/^#?[0-9a-f]{6}$/i.test(v)) {
+        const hex = '#' + v.replace('#', '');
+        cur[key] = hex;
+        const picker = el.parentElement && el.parentElement.querySelector('input[type=color]');
+        if (picker) picker.value = hex;
+      } else return; // не трогаем, пока не ввели корректный hex
+    } else cur[key] = el.value;
 
     writeSettings(cur);
     applyToDom(cur);
@@ -703,6 +980,24 @@ function mount() {
         const shown = meta && meta.scale ? Math.round(Number(el.value) * meta.scale) : el.value;
         out.textContent = shown + ((meta && meta.unit) || '');
       }
+    }
+    // «выключен» у захвата — обновляем подпись статуса
+    if (key === 'captureMode' || key === 'enabled') {
+      setTimeout(updateVisStatus, 300);
+    }
+  });
+
+  // Во время перетаскивания цветового пикера (input) — ок, вызовы частые, но лёгкие.
+  holder.addEventListener('change', (e) => {
+    const el = e.target;
+    const key = el.getAttribute && el.getAttribute('data-key');
+    if (!key) return;
+    if (el.getAttribute('data-type') === 'select') {
+      const cur = readSettings();
+      cur[key] = el.value;
+      writeSettings(cur);
+      applyToDom(cur);
+      if (key === 'captureMode') setTimeout(updateVisStatus, 600);
     }
   });
 
@@ -775,7 +1070,13 @@ function mountGearButton() {
   btn.id = 'ymwp-gear';
   btn.title = 'Настройки обоев';
   btn.setAttribute('aria-label', 'Настройки обоев');
+  // Инлайн-стили тоже с !important: страховка от правил Яндекса, которые
+  // перебивали оформление кнопки на первом запуске (белая шестерёнка).
+  btn.style.setProperty('background', 'rgba(255,255,255,.07)', 'important');
+  btn.style.setProperty('border', '1px solid rgba(255,255,255,.1)', 'important');
+  btn.style.setProperty('color', 'rgba(255,255,255,.65)', 'important');
   btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" ' +
+    'style="stroke:currentColor!important;fill:none!important;color:inherit!important" ' +
     'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
     '<circle cx="12" cy="12" r="3"/>' +
     '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 ' +
@@ -826,8 +1127,210 @@ function open() {
   const ov = document.getElementById('ymwp-overlay');
   if (ov) ov.classList.add('open');
   applyToDom(readSettings());
+  if (currentTab === 'we') setTimeout(loadWePanel, 30);
+  if (currentTab === 'vis') setTimeout(updateVisStatus, 120);
   logstep('panel opened');
 }
+
+// ---------- вспомогательные: статус, тост ----------
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function showToast(msg) {
+  mount();
+  let el = document.getElementById('ymwp-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'ymwp-toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 3200);
+  logstep('toast: ' + msg);
+}
+
+function updateVisStatus(verbose) {
+  const box = document.querySelector('[data-visstatus]');
+  if (!box) return;
+  if (!visualizer) { box.textContent = 'модуль визуализатора не загрузился'; return; }
+  const st = visualizer.status();
+  const names = { off: 'выключен', system: 'системный звук', app: 'Яндекс Музыка' };
+  let text = (names[st.mode] || st.mode) + ' — ' + (st.running ? 'звук ловится' : 'нет сигнала');
+  if (st.mode === 'off') text = 'выключен — включите захват в списке выше';
+  else if (st.error) text += ' (' + st.error + ')';
+  if (st.hasStereo) text += ', стерео L/R';
+  box.textContent = text;
+  if (verbose) showToast('Захват: ' + text);
+}
+
+// ---------- вкладка «Сцены WE» ----------
+const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [] };
+
+function setWeBody(html) {
+  const body = document.querySelector('.ymwp-we-body');
+  if (body) body.innerHTML = html;
+}
+
+async function loadWePanel(force) {
+  if (weState.loading) return;
+  if (weState.loaded && !force) { renderWeList(); return; }
+  weState.loading = true;
+  setWeBody('<div class="ymwp-we-info">Смотрю Steam Workshop и импортированные сцены…</div>');
+  try {
+    const [scenes, list] = await Promise.all([
+      ipcRenderer.invoke('ymwp:scenes-list'),
+      ipcRenderer.invoke('ymwp:we-list')
+    ]);
+    weState.scenes = Array.isArray(scenes) ? scenes : [];
+    weState.items = (list && list.ok && list.items) ? list.items : [];
+    weState.loaded = true;
+    weState.workshopDir = (list && list.workshopDir) || '';
+  } catch (e) {
+    setWeBody('<div class="ymwp-we-info">Не удалось получить список: ' + esc(e.message) + '</div>');
+    weState.loading = false;
+    return;
+  }
+  weState.loading = false;
+  renderWeList();
+}
+
+function sceneCard(s) {
+  const st = s.stats || {};
+  const bits = [];
+  if (st.images) bits.push('картинок: ' + st.images);
+  if (st.particles) bits.push('частиц: ' + st.particles);
+  if (st.texts) bits.push('текста: ' + st.texts);
+  if (st.sounds) bits.push('звуков: ' + st.sounds);
+  const thumb = s.preview
+    ? `<img class="ymwp-thumb" src="${esc(s.preview)}" alt="">`
+    : `<div class="ymwp-thumb ympw-thumb-empty">WE</div>`;
+  return `<div class="ymwp-we-card" data-card="${esc(s.id)}">
+    ${thumb}
+    <div class="ymwp-we-meta">
+      <div class="ymwp-we-title">${esc(s.title || s.id)}</div>
+      <div class="ymwp-we-sub">${esc(bits.join(' · ') || 'сцена')}</div>
+    </div>
+    <div class="ymwp-we-actions">
+      <button class="ymwp-mini is-primary" data-we="activate:${esc(s.id)}">Включить</button>
+      <button class="ymwp-mini" data-we="delete:${esc(s.id)}">Удалить</button>
+    </div>
+  </div>`;
+}
+
+function itemCard(it) {
+  const isWeb = /web/i.test(it.type);
+  const supported = /scene|video/i.test(it.type);
+  const kind = isWeb ? 'Web' : (/scene/i.test(it.type) ? 'Сцена' : 'Видео');
+  const thumb = it.preview
+    ? `<img class="ymwp-thumb" src="ymwp://we-preview/${esc(it.id)}" alt="">`
+    : `<div class="ymwp-thumb ympw-thumb-empty">WE</div>`;
+  const active = it.installed;
+  return `<div class="ymwp-we-card">
+    ${thumb}
+    <div class="ymwp-we-meta">
+      <div class="ymwp-we-title">${esc(it.title || it.id)}</div>
+      <div class="ymwp-we-sub"><span class="ymwp-badge">${kind}</span>${active ? ' <span class="ymwp-badge is-on">установлено</span>' : ''}${supported ? '' : ' <span class="ymwp-badge is-off">не поддерживается</span>'}</div>
+    </div>
+    <div class="ymwp-we-actions">
+      ${supported ? `<button class="ymwp-mini is-primary" data-we="install:${esc(it.id)}">${active ? 'Переустановить' : 'Установить'}</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderWeList() {
+  const S = readSettings();
+  const q = weState.filter.toLowerCase();
+  const scenes = weState.scenes.filter((s) => !q || String(s.title || '').toLowerCase().includes(q));
+  const items = weState.items.filter((i) => {
+    if (weState.tab === 'scenes' && !/scene/i.test(i.type)) return false;
+    if (weState.tab === 'videos' && !/video/i.test(i.type)) return false;
+    if (weState.tab === 'web' && !/web/i.test(i.type)) return false;
+    if (!q) return true;
+    return String(i.title || '').toLowerCase().includes(q) || String(i.id).includes(q);
+  });
+  const tabs = [
+    ['all', 'Все'],
+    ['scenes', 'Сцены'],
+    ['videos', 'Видео'],
+    ['web', 'Web']
+  ].map(([k, l]) => `<button class="ymwp-tab${weState.tab === k ? ' is-active' : ''}" data-we="tab:${k}">${l}</button>`).join('');
+
+  const html = `
+    <div class="ymwp-we-search">
+      <input type="text" class="ymwp-search-input" data-weinput placeholder="Поиск по названию…" value="${esc(weState.filter)}">
+      <div class="ymwp-we-tabs">${tabs}</div>
+    </div>
+    <div class="ymwp-we-section">
+      <div class="ymwp-we-sect-title">Мои сцены (${scenes.length})</div>
+      ${scenes.length ? scenes.map(sceneCard).join('') : '<div class="ymwp-we-info">Пока ничего не импортировано.</div>'}
+    </div>
+    <div class="ymwp-we-section">
+      <div class="ymwp-we-sect-title">В Steam Workshop — обоев: ${weState.items.length}${weState.workshopDir ? '' : ' (папка Steam не найдена)'}</div>
+      ${items.length ? items.map(itemCard).join('') : '<div class="ymwp-we-info">Нет подходящих обоев.</div>'}
+    </div>
+    <div class="ymwp-we-info ympw-we-note">
+      Сцены WE рендерятся упрощённо: картинки/параллакс/частицы/звук. Шейдерные эффекты
+      (blur, waterwaves, shake) и 3D-модели не поддерживаются — это ограничение движка WE.
+    </div>`;
+  setWeBody(html);
+}
+
+async function handleWeAction(action, el) {
+  const idx = action.indexOf(':');
+  const cmd = idx < 0 ? action : action.slice(0, idx);
+  const arg = idx < 0 ? '' : action.slice(idx + 1);
+
+  if (cmd === 'refresh') { loadWePanel(true); return; }
+  if (cmd === 'tab') { weState.tab = arg; renderWeList(); return; }
+  if (cmd === 'activate') {
+    const res = await ipcRenderer.invoke('ymwp:set-wallpaper', { type: 'scene', id: arg });
+    if (res && res.ok) showToast('Сцена включена');
+    else showToast('Не удалось включить сцену');
+    return;
+  }
+  if (cmd === 'delete') {
+    if (!confirm('Удалить импортированную сцену?')) return;
+    const res = await ipcRenderer.invoke('ymwp:we-delete', arg);
+    if (res && res.ok) { showToast('Сцена удалена'); loadWePanel(true); }
+    else showToast('Не удалось удалить');
+    return;
+  }
+  if (cmd === 'install') {
+    if (el) { el.disabled = true; el.textContent = 'Импорт…'; }
+    try {
+      const res = await ipcRenderer.invoke('ymwp:we-import', arg);
+      if (res && res.ok) {
+        showToast(res.kind === 'scene'
+          ? 'Сцена установлена: ' + (res.title || res.id)
+          : 'Видео-обои установлены');
+        weState.loaded = false;
+        loadWePanel(true);
+      } else {
+        showToast('Ошибка: ' + ((res && res.error) || 'неизвестная'));
+        if (el) { el.disabled = false; el.textContent = 'Установить'; }
+      }
+    } catch (e) {
+      showToast('Ошибка: ' + e.message);
+      if (el) { el.disabled = false; el.textContent = 'Установить'; }
+    }
+    return;
+  }
+}
+
+// поиск в списке обоев (делегированный ввод)
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!el || !el.hasAttribute || !el.hasAttribute('data-weinput')) return;
+  weState.filter = el.value || '';
+  renderWeList();
+  const again = document.querySelector('[data-weinput]');
+  if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+}, true);
+
 
 function close() {
   const ov = document.getElementById('ymwp-overlay');
@@ -842,6 +1345,22 @@ function resetAll() {
 }
 
 module.exports = { open, close, resetAll, applyToDom, readSettings };
+
+// ---------- живое применение settings.json ----------
+// Правка файла руками (или из скрипта) подхватывается без перезапуска
+// приложения: панель тоже пишет в этот файл, поэтому просто следим за mtime.
+(function watchSettingsFile() {
+  let last = 0;
+  setInterval(() => {
+    try {
+      const st = fs.statSync(SETTINGS_PATH);
+      if (st.mtimeMs !== last) {
+        if (last !== 0) applyToDom(readSettings());
+        last = st.mtimeMs;
+      }
+    } catch (e) {}
+  }, 600);
+})();
 
 // ============ Автозапуск кнопки настроек ============
 // Кнопка должна появляться сразу при загрузке страницы, а не после

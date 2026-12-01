@@ -17,14 +17,22 @@ const path = require('path');
 const fs = require('fs');
 const electron = require('electron');
 const { pathToFileURL } = require('url');
+const weimport = require('./weimport');
 
 const { app, ipcMain, protocol, net, dialog } = electron;
 const OriginalBrowserWindow = electron.BrowserWindow;
 logstep('electron required, app=' + typeof app + ', BW=' + typeof OriginalBrowserWindow);
 
+// Автовоспроизведение без жеста пользователя: нужно и видео-обоям со звуком,
+// и звуку сцены Wallpaper Engine.
+try {
+  app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+} catch (e) {}
+
 // ---------- Пути и конфиг ----------
 const MOD_DIR = path.join(app.getPath('appData'), 'ym-live-wallpaper');
 const WALLPAPER_DIR = path.join(MOD_DIR, 'wallpapers');
+const SCENES_DIR = path.join(MOD_DIR, 'scenes');
 const CONFIG_PATH = path.join(MOD_DIR, 'config.json');
 const USER_CSS_PATH = path.join(MOD_DIR, 'wallpaper.css');
 
@@ -47,9 +55,12 @@ div, main, section, aside, header, footer, nav {
 
 function ensureDirs() {
   fs.mkdirSync(WALLPAPER_DIR, { recursive: true });
+  fs.mkdirSync(SCENES_DIR, { recursive: true });
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify({
       file: null,        // явный путь к видео; null = брать самый свежий из wallpapers/
+      wallpaperType: 'video', // 'video' | 'scene' (сцена Wallpaper Engine)
+      sceneId: null,     // какая сцена из scenes/ активна
       pauseOnBlur: false, // true = пауза при потере фокуса окном
       dim: 0.35,         // затемнение видео 0..0.9 (читаемость интерфейса)
       volume: 0          // громкость видео 0..1 (0 = muted, autoplay гарантирован)
@@ -61,7 +72,7 @@ function ensureDirs() {
 }
 
 function readConfig() {
-  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); }
+  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, '')); }
   catch { return {}; }
 }
 
@@ -97,12 +108,72 @@ function resolveWallpaper() {
   return null;
 }
 
+// Что показывать сейчас: видеофайл или сцена Wallpaper Engine
+function resolveWallpaperInfo() {
+  const cfg = readConfig();
+  if (cfg.wallpaperType === 'scene' && cfg.sceneId) {
+    const dir = path.join(SCENES_DIR, String(cfg.sceneId).replace(/[^\w\-]+/g, '_'));
+    if (fs.existsSync(path.join(dir, 'bundle.json'))) {
+      return { type: 'scene', id: path.basename(dir), dir };
+    }
+    logstep('scene missing: ' + dir + ' — откат на видео');
+  }
+  return { type: 'video', file: resolveWallpaper() };
+}
+
+// ---------- MIME для отдачи файлов сцены ----------
+const MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.json': 'application/json',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
+  '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.js': 'text/javascript',
+  '.html': 'text/html', '.css': 'text/css'
+};
+function mimeFor(name) {
+  return MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
+}
+
+// Безопасное разрешение пути внутри каталога (защита от ..)
+function safeJoin(root, rel) {
+  const norm = path.normalize(rel).replace(/^([./\\])+/, '');
+  const full = path.join(root, norm);
+  const rp = path.resolve(root);
+  if (!path.resolve(full).startsWith(rp + path.sep) && path.resolve(full) !== rp) return null;
+  return full;
+}
+
+function fileResponse(file) {
+  if (!file || !fs.existsSync(file)) return new Response('not found', { status: 404 });
+  const stat = fs.statSync(file);
+  return new Response(streamToWeb(fs.createReadStream(file)), {
+    status: 200,
+    headers: {
+      'Content-Type': mimeFor(file),
+      'Content-Length': String(stat.size),
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*'
+    }
+  });
+}
+
+
 // ---------- Привилегированная схема ymwp:// ----------
 // Должна быть зарегистрирована ДО app.ready. bypassCSP решает проблему
 // с Content-Security-Policy страницы music.yandex.ru, stream — потоковое видео.
+// corsEnabled нужен для fetch() сцен (bundle.json и текстуры грузятся из
+// рендера через fetch, а страница живёт на другом origin).
 protocol.registerSchemesAsPrivileged([{
   scheme: 'ymwp',
-  privileges: { stream: true, supportFetchAPI: true, bypassCSP: true, corsEnabled: false }
+  privileges: {
+    standard: true,
+    secure: true,
+    stream: true,
+    supportFetchAPI: true,
+    bypassCSP: true,
+    corsEnabled: true
+  }
 }]);
 
 // ---------- Патч BrowserWindow ----------
@@ -194,15 +265,43 @@ function hookWindow(win) {
 app.whenReady().then(() => {
   ensureDirs();
 
-  // Отдача видеофайла.
-  // net.fetch(file://) ломался на путях с кириллицей и пробелами
-  // (FFmpegDemuxer: data source error) и не поддерживал Range-запросы,
-  // без которых Chromium не грузит длинные видео. Поэтому читаем файл
-  // сами и отдаём стримом с поддержкой Range.
+  // ---------- Отдача файлов через ympw:// ----------
+  //   ympw://wallpaper/current      — видео-обои (с Range, как раньше);
+  //   ympw://scene/<id>/<путь>      — файлы импортированной сцены WE;
+  //   ympw://we-preview/<id>        — превью элемента мастерской.
   protocol.handle('ymwp', async (request) => {
-    const file = resolveWallpaper();
-    if (!file) return new Response('no wallpaper', { status: 404 });
     try {
+      const url = new URL(request.url);
+      const host = url.hostname || '';
+      const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+
+      if (host === 'scene') {
+        const id = String(parts[0] || '').replace(/[^\w\-]+/g, '_');
+        const rel = parts.slice(1).join('/');
+        const root = path.join(SCENES_DIR, id);
+        const file = safeJoin(root, rel);
+        if (!file) return new Response('bad path', { status: 403 });
+        return fileResponse(file);
+      }
+
+      if (host === 'we-preview') {
+        const id = String(parts[0] || '');
+        const wdir = weimport.workshopDir();
+        if (!wdir || !/^[\w\-]+$/.test(id)) return new Response('no preview', { status: 404 });
+        const dir = path.join(wdir, id);
+        let names = [];
+        try { names = fs.readdirSync(dir); } catch (e) { return new Response('no preview', { status: 404 }); }
+        for (const name of names) {
+          if (/^preview\.(gif|jpg|jpeg|png|webp)$/i.test(name)) {
+            return fileResponse(path.join(dir, name));
+          }
+        }
+        return new Response('no preview', { status: 404 });
+      }
+
+      // host === 'wallpaper' (или пустой) — видео-обои с поддержкой Range
+      const file = resolveWallpaper();
+      if (!file) return new Response('no wallpaper', { status: 404 });
       if (!fs.existsSync(file)) {
         logstep('wallpaper missing: ' + file);
         return new Response('not found', { status: 404 });
@@ -255,13 +354,206 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('ymwp:get-config', () => ({
-    ...readConfig(),
-    wallpaper: resolveWallpaper()
-  }));
+  // Loopback-звук для визуализатора: «системный звук» без диалога выбора экрана.
+  try {
+    const { desktopCapturer, session } = electron;
+    session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
+      desktopCapturer.getSources({ types: ['screen'] }).then((sources) => {
+        if (!sources.length) { callback({}); return; }
+        callback({ video: sources[0], audio: 'loopback' });
+      }).catch((e) => {
+        logstep('getSources failed: ' + e.message);
+        callback({});
+      });
+    }, { useSystemPicker: false });
+    logstep('display media handler set (loopback audio)');
+  } catch (e) {
+    logstep('display media handler FAILED: ' + e.message);
+  }
+
+  ipcMain.handle('ymwp:get-config', () => {
+    const cfg = readConfig();
+    const info = resolveWallpaperInfo();
+    return {
+      ...cfg,
+      wallpaper: info.type === 'video' ? info.file : null,
+      wallpaperType: info.type,
+      scene: info.type === 'scene' ? { id: info.id } : null
+    };
+  });
 
   ipcMain.handle('ymwp:get-user-css', () => {
     try { return fs.readFileSync(USER_CSS_PATH, 'utf8'); } catch { return ''; }
+  });
+
+  // ---------- Wallpaper Engine: список и импорт ----------
+  ipcMain.handle('ymwp:we-list', () => {
+    try {
+      const res = weimport.listWorkshopItems(MOD_DIR);
+      return { ok: true, ...res };
+    } catch (e) {
+      logstep('we-list FAILED: ' + (e && e.stack || e));
+      return { ok: false, error: e.message };
+    }
+  });
+
+  // Источники экрана для резервного loopback-захвата звука
+  ipcMain.handle('ymwp:capture-sources', async () => {
+    try {
+      const { desktopCapturer } = electron;
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      return {
+        ok: true,
+        sources: sources.map((s) => ({ id: s.id, name: s.name }))
+      };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  // Файлы сцены для рендера. Через IPC, а не ympw://fetch: у страницы
+  // Яндекса строгий CSP и кастомная схема в fetch блокируется.
+  ipcMain.handle('ymwp:scene-bundle', (e, id) => {
+    try {
+      const dir = path.join(SCENES_DIR, String(id || '').replace(/[^\w\-]+/g, '_'));
+      const file = path.join(dir, 'bundle.json');
+      if (!fs.existsSync(file)) return { ok: false, error: 'bundle.json не найден' };
+      return { ok: true, bundle: JSON.parse(fs.readFileSync(file, 'utf8')) };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('ymwp:scene-file', (e, id, rel) => {
+    try {
+      const root = path.join(SCENES_DIR, String(id || '').replace(/[^\w\-]+/g, '_'));
+      const file = safeJoin(root, String(rel || ''));
+      if (!file) return { ok: false, error: 'bad path' };
+      if (!fs.existsSync(file)) return { ok: false, error: 'not found' };
+      const stat = fs.statSync(file);
+      if (stat.size > 64 * 1024 * 1024) return { ok: false, error: 'too big' };
+      return { ok: true, data: fs.readFileSync(file) };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('ymwp:scenes-list', () => {    const out = [];
+    try {
+      for (const id of fs.readdirSync(SCENES_DIR)) {
+        const dir = path.join(SCENES_DIR, id);
+        try {
+          const b = JSON.parse(fs.readFileSync(path.join(dir, 'bundle.json'), 'utf8'));
+          out.push({
+            id,
+            title: b.title || id,
+            stats: b.stats || {},
+            preview: b.preview ? ('ymwp://scene/' + id + '/' + b.preview) : null,
+            importedAt: b.importedAt || 0
+          });
+        } catch (e) {}
+      }
+    } catch (e) {}
+    out.sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
+    return out;
+  });
+
+  ipcMain.handle('ymwp:we-import', async (e, itemId) => {
+    try {
+      const list = weimport.listWorkshopItems(MOD_DIR);
+      const item = list.items.find((i) => i.id === String(itemId));
+      if (!item) return { ok: false, error: 'Обои не найдены в мастерской' };
+      const res = await weimport.importItem(item, MOD_DIR, { maxTexture: 2048 });
+      if (res.kind === 'video') {
+        const prepared = await prepareWallpaper(res.file);
+        const cfg = readConfig();
+        cfg.file = prepared;
+        cfg.wallpaperType = 'video';
+        cfg.sceneId = null;
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+        broadcastReload();
+        return { ok: true, kind: 'video', title: res.title, file: prepared };
+      }
+      const cfg = readConfig();
+      cfg.wallpaperType = 'scene';
+      cfg.sceneId = res.id;
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+      broadcastReload();
+      return {
+        ok: true, kind: 'scene', id: res.id, title: res.title,
+        stats: res.stats, bytes: res.bytes
+      };
+    } catch (err) {
+      logstep('we-import FAILED: ' + (err && err.stack || err));
+      return { ok: false, error: err.message };
+    }
+  });
+
+  // Импорт scene.pkg, выбранного вручную (файл или папка обоев)
+  ipcMain.handle('ymwp:we-import-path', async (e) => {
+    try {
+      const win = PatchedBrowserWindow.fromWebContents(e.sender);
+      const r = await dialog.showOpenDialog(win, {
+        title: 'Выберите scene.pkg или папку обоев Wallpaper Engine',
+        filters: [{ name: 'Wallpaper Engine', extensions: ['pkg'] }],
+        properties: ['openFile', 'openDirectory']
+      });
+      if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
+      const chosen = r.filePaths[0];
+      let res;
+      if (fs.statSync(chosen).isDirectory()) {
+        res = await weimport.importItem({ dir: chosen }, MOD_DIR, { maxTexture: 2048 });
+      } else {
+        res = weimport.importScene(chosen, path.dirname(chosen), MOD_DIR, { maxTexture: 2048 });
+      }
+      if (res.kind === 'video') {
+        const prepared = await prepareWallpaper(res.file);
+        const cfg = readConfig();
+        cfg.file = prepared; cfg.wallpaperType = 'video'; cfg.sceneId = null;
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+        broadcastReload();
+        return { ok: true, kind: 'video', title: res.title, file: prepared };
+      }
+      const cfg = readConfig();
+      cfg.wallpaperType = 'scene';
+      cfg.sceneId = res.id;
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+      broadcastReload();
+      return { ok: true, kind: 'scene', id: res.id, title: res.title, stats: res.stats, bytes: res.bytes };
+    } catch (err) {
+      logstep('we-import-path FAILED: ' + (err && err.stack || err));
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('ymwp:set-wallpaper', (e, payload) => {
+    try {
+      const cfg = readConfig();
+      if (payload && payload.type === 'scene' && payload.id) {
+        cfg.wallpaperType = 'scene';
+        cfg.sceneId = String(payload.id);
+      } else if (payload && payload.type === 'video') {
+        cfg.wallpaperType = 'video';
+        if (payload.file) cfg.file = payload.file;
+      }
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+      broadcastReload();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('ymwp:we-delete', (e, id) => {
+    try {
+      weimport.deleteScene(id, MOD_DIR);
+      const cfg = readConfig();
+      if (cfg.sceneId === id) { cfg.wallpaperType = 'video'; cfg.sceneId = null; fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2)); }
+      broadcastReload();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   });
 
   // Нативный диалог выбора видео (вызывается из DevTools: ymwp.pick())
@@ -281,10 +573,13 @@ app.whenReady().then(() => {
 
     const cfg = readConfig();
     cfg.file = prepared;
+    cfg.wallpaperType = 'video';
+    cfg.sceneId = null;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
     broadcastReload();
     return cfg.file;
   });
+
 
   // Подготовка видеофайла.
   // 1) Проверяем, в порядке ли оно (1080p H.264, не больше 60 МБ).

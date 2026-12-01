@@ -22,30 +22,53 @@ public class Cap {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   public struct RECT { public int Left, Top, Right, Bottom; }
   public delegate bool EnumWindowsProc(IntPtr h, IntPtr p);
 
+  static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+  static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+  const uint SWP_NOMOVE = 0x0002, SWP_NOSIZE = 0x0001, SWP_SHOWWINDOW = 0x0040;
+
+  // Окно выбираем по PID процесса Яндекс Музыки: по заголовку находились
+  // чужие окна (у DeepSeek Harness в заголовке тоже встречалось «Яндекс»).
   public static List<IntPtr> FindYM() {
     var found = new List<IntPtr>();
+    var pids = new HashSet<uint>();
+    foreach (var p in System.Diagnostics.Process.GetProcesses()) {
+      try {
+        if (p.ProcessName.IndexOf("Музыка", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            p.ProcessName.IndexOf("YandexMusic", StringComparison.OrdinalIgnoreCase) >= 0) pids.Add((uint)p.Id);
+      } catch {}
+    }
     EnumWindows((h, p) => {
       if (!IsWindowVisible(h)) return true;
-      var sb = new StringBuilder(256);
-      GetWindowText(h, sb, 256);
-      var t = sb.ToString();
-      if (t.Contains("Музыка") || t.Contains("Яндекс") || t.Contains("Yandex")) found.Add(h);
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (pids.Contains(pid)) found.Add(h);
       return true;
     }, IntPtr.Zero);
     return found;
+  }
+
+  public static void BringToFront(IntPtr h) {
+    ShowWindow(h, 9); // SW_RESTORE
+    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(h);
+    System.Threading.Thread.Sleep(700);
+    SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(h);
+    System.Threading.Thread.Sleep(500);
   }
 }
 "@
 $wins = [Cap]::FindYM()
 if ($wins.Count -eq 0) { Write-Output "NO_WINDOW"; exit 1 }
 $h = $wins[0]
-[Cap]::ShowWindow($h, 9) | Out-Null
-[Cap]::SetForegroundWindow($h) | Out-Null
-Start-Sleep -Milliseconds 1200
+[Cap]::BringToFront($h) | Out-Null
+Start-Sleep -Milliseconds 600
+$fg = [Cap]::GetForegroundWindow()
 $r = New-Object Cap+RECT
 [Cap]::GetWindowRect($h, [ref]$r) | Out-Null
 $w = $r.Right - $r.Left
@@ -56,7 +79,7 @@ $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($r.Left, $r.Top, 0, 0, (New-Object System.Drawing.Size($w, $ht)))
 $bmp.Save("__OUT__", [System.Drawing.Imaging.ImageFormat]::Png)
 $g.Dispose(); $bmp.Dispose()
-Write-Output "OK: ${w}x${ht}"
+Write-Output "OK: ${'$'}{w}x${'$'}{ht} fg=${'$'}($fg -eq ${'$'}h)"
 `;
 
 function shoot(name) {
