@@ -284,6 +284,8 @@ const TABS = [
   },
   {
     id: 'scene', label: 'Сцена', items: [
+      { type: 'sceneprops' },
+      { action: 'scene-reset', label: 'Сбросить настройки сцены' },
       { key: 'sceneParallax', type: 'range', min: 0, max: 200, step: 5, label: 'Параллакс от мыши', unit: '%' },
       { key: 'sceneZoom', type: 'range', min: 80, max: 140, step: 5, label: 'Масштаб сцены', unit: '%' },
       { key: 'sceneOpacity', type: 'range', min: 10, max: 100, step: 5, label: 'Яркость слоёв', unit: '%' },
@@ -502,7 +504,8 @@ ${s.hideSplash ? `
 
   // --- визуализатор и сцена Wallpaper Engine ---
   try { if (wescene) wescene.applySettings(s); } catch (e) { logstep('wescene apply: ' + e.message); }
-  try { if (visualizer) visualizer.applySettings(s); } catch (e) { logstep('visualizer apply: ' + e.message); }
+  try { if (visualizer) visualizer.applySettings(Object.assign({}, s, sceneAudioOverlay)); } catch (e) { logstep('visualizer apply: ' + e.message); }
+  scheduleSceneAudioSync();
 
   logstep('applyToDom ok');
 }
@@ -551,8 +554,8 @@ function buildHtml(s, activeTab) {
 
   const tab = TABS.find(t => t.id === activeTab) || TABS[0];
   const rows = tab.items.map(it => {
-    if (it.action === 'pick') {
-      return `<button class="ymwp-pick" data-action="pick">${it.label}</button>`;
+    if (it.action) {
+      return `<button class="ymwp-pick" data-action="${it.action}">${it.label}</button>`;
     }
     if (it.type === 'visstatus') {
       return `<div class="ymwp-row ympw-status-row">
@@ -585,6 +588,11 @@ function buildHtml(s, activeTab) {
           <input type="color" data-key="${it.key}" data-type="color" value="${val}">
           <input type="text" class="ymwp-hex" data-key="${it.key}" data-type="text" value="${val}" maxlength="7">
         </div>
+      </div>`;
+    }
+    if (it.type === 'sceneprops') {
+      return `<div class="ymwp-sceneprops" data-sceneprops>
+        <div class="ymwp-we-info">Смотрю настройки активной сцены…</div>
       </div>`;
     }
     if (it.type === 'we') {
@@ -810,6 +818,14 @@ const PANEL_CSS = `
 .ymwp-badge.is-off{background:rgba(255,59,48,.28)}
 .ymwp-we-info{font-size:11.5px;opacity:.6;line-height:1.4;padding:6px 2px}
 .ymwp-we-note{margin-top:6px;padding:9px 10px;background:rgba(255,255,255,.04);border-radius:10px;opacity:.55}
+/* ---------- настройки активной сцены ---------- */
+.ymwp-sp-title{font-size:12px;font-weight:600;opacity:.85;margin:12px 0 4px;
+  padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.08)}
+.ymwp-sp-group{font-size:11px;text-transform:uppercase;letter-spacing:.06em;opacity:.45;
+  margin:14px 0 4px}
+.ymwp-sp-text{width:100%;background:rgba(255,255,255,.08);color:#fff;border:1px solid rgba(255,255,255,.12);
+  border-radius:9px;padding:8px 10px;font-size:12.5px;font-family:inherit;margin-top:6px}
+.ymwp-row.is-disabled{opacity:.55}
 #ymwp-toast{position:fixed;left:50%;bottom:38px;transform:translate(-50%,20px);z-index:2147483600;
   background:rgba(20,22,28,.96);color:#fff;border:1px solid rgba(255,255,255,.14);
   padding:11px 18px;border-radius:12px;font-size:13px;font-family:system-ui,"Segoe UI",sans-serif;
@@ -892,6 +908,7 @@ function mount() {
       renderInto(holder);
       if (tabId === 'we') setTimeout(loadWePanel, 30);
       if (tabId === 'vis') setTimeout(updateVisStatus, 60);
+      if (tabId === 'scene') setTimeout(loadSceneProps, 30);
       return;
     }
     const weAction = t.getAttribute('data-we');
@@ -900,6 +917,17 @@ function mount() {
     if (action === 'close') return close();
     if (action === 'reset') return resetAll();
     if (action === 'vis-test') return updateVisStatus(true);
+    if (action === 'scene-reset') {
+      const id = sceneState.id;
+      if (!id) { showToast('Сцена не активна'); return; }
+      ipcRenderer.invoke('ymwp:scene-user-reset', id).then(() => {
+        showToast('Настройки сцены сброшены');
+        ipcRenderer.invoke('ymwp:set-wallpaper', { type: 'scene', id });
+        setTimeout(loadSceneProps, 1500);
+        setTimeout(() => { syncSceneAudio(); }, 2000);
+      });
+      return;
+    }
     if (action === 'we-refresh') { loadWePanel(true); return; }
     if (action === 'we-import-path') {
       t.disabled = true;
@@ -948,6 +976,16 @@ function mount() {
 
   holder.addEventListener('input', (e) => {
     const el = e.target;
+    const spKey = el.getAttribute && el.getAttribute('data-sp');
+    if (spKey) {
+      handleScenePropChange(el, spKey);
+      if (el.getAttribute('data-sptype') === 'slider') {
+        const row = el.closest('.ymwp-row');
+        const out = row && row.querySelector('output');
+        if (out) out.textContent = el.value;
+      }
+      return;
+    }
     const key = el.getAttribute && el.getAttribute('data-key');
     if (!key) return;
     const type = el.getAttribute('data-type');
@@ -990,6 +1028,8 @@ function mount() {
   // Во время перетаскивания цветового пикера (input) — ок, вызовы частые, но лёгкие.
   holder.addEventListener('change', (e) => {
     const el = e.target;
+    const spKeyC = el.getAttribute && el.getAttribute('data-sp');
+    if (spKeyC) { handleScenePropChange(el, spKeyC); return; }
     const key = el.getAttribute && el.getAttribute('data-key');
     if (!key) return;
     if (el.getAttribute('data-type') === 'select') {
@@ -1120,6 +1160,252 @@ function mountGearButton() {
   logstep('gear button mounted');
 }
 
+// ============ Настройки активной сцены (user properties из project.json) ============
+// В Wallpaper Engine у каждой сцены свой набор настроек: аудио-бары, lateral
+// stereo, splash, цвет баров, костюмы, часы, линзы и т.д. Здесь эти свойства
+// показываются в панели, сохраняются отдельно для каждой сцены
+// (scenes/<id>/user.json) и применяются к рендеру/визуализатору на лету.
+const sceneState = { id: null, title: '', properties: [], values: {}, audio: {}, loading: false };
+let sceneAudioOverlay = {};   // аудио-свойства сцены -> настройки визуализатора
+
+// "0.52 0.05 0.03" (WE color) <-> "#hex"
+function hexFromColorValue(v) {
+  const parts = String(v == null ? '' : v).trim().split(/\s+/).map(Number);
+  if (parts.length < 3 || parts.some((x) => !Number.isFinite(x))) return null;
+  const to = (x) => Math.max(0, Math.min(255, Math.round(x * 255))).toString(16).padStart(2, '0');
+  return '#' + to(parts[0]) + to(parts[1]) + to(parts[2]);
+}
+function colorValueFromHex(hex) {
+  const h = String(hex || '').replace('#', '');
+  if (!/^[0-9a-f]{6}$/i.test(h)) return null;
+  const f = (i) => (parseInt(h.slice(i, i + 2), 16) / 255).toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  return f(0) + ' ' + f(2) + ' ' + f(4);
+}
+// Условие показа свойства ("countdownenabled.value==true")
+function sceneConditionHolds(cond) {
+  if (!cond) return true;
+  const m = /^([\w.]+)\.value\s*==\s*(.+)$/.exec(String(cond).trim());
+  if (!m) return true;
+  const key = m[1].split('.').pop();
+  const cur = sceneState.values[key];
+  let expect = m[2].trim().replace(/^['"]|['"]$/g, '');
+  if (/^true$/i.test(expect)) return !!cur;
+  if (/^false$/i.test(expect)) return !cur;
+  return String(cur) === expect;
+}
+
+// Аудио-свойства сцены -> стили визуализатора (как в WE: у каждой сцены свои)
+const SCENE_STYLE_MAP = [
+  [/lateral/i, 'vis_lateral'],
+  [/splash/i, 'vis_splash'],
+  [/wave/i, 'vis_waves'],
+  [/particle/i, 'vis_particles'],
+  [/ring/i, 'vis_rings'],
+  [/radial/i, 'vis_radial'],
+  [/grid/i, 'vis_grid'],
+  [/bottom/i, 'vis_barsBottom'],
+  [/circle|spectrum/i, 'vis_spectrumCircle'],
+  [/bars/i, 'vis_bars']
+];
+function buildSceneAudioOverlay(props, values) {
+  const overlay = {};
+  let touched = false;
+  for (const p of props || []) {
+    if (!p.audio) continue;
+    const v = values[p.key];
+    if (p.type === 'bool') {
+      let matched = false;
+      for (const [re, key] of SCENE_STYLE_MAP) {
+        if (re.test(p.key)) { overlay[key] = !!v; matched = true; touched = true; }
+      }
+      if (!matched) { /* неизвестное аудио-свойство — не трогаем */ }
+    } else if (p.type === 'color') {
+      const hex = hexFromColorValue(v);
+      if (hex) { overlay.colorMode = 'custom'; overlay.customColor = hex; touched = true; }
+    }
+  }
+  return touched ? overlay : {};
+}
+
+function applyVisualizerWithOverlay(base) {
+  if (!visualizer) return;
+  try {
+    visualizer.applySettings(Object.assign({}, base || readSettings(), sceneAudioOverlay));
+  } catch (e) { logstep('visualizer overlay: ' + e.message); }
+}
+
+async function fetchActiveScene() {
+  try {
+    const cfg = await ipcRenderer.invoke('ymwp:get-config');
+    if (!cfg || cfg.wallpaperType !== 'scene' || !cfg.scene || !cfg.scene.id) return null;
+    const res = await ipcRenderer.invoke('ymwp:scene-props', cfg.scene.id);
+    if (!res || !res.ok) return null;
+    return {
+      id: cfg.scene.id, title: res.title || '',
+      properties: res.properties || [], values: res.values || {}, audio: res.audio || {}
+    };
+  } catch (e) { logstep('fetchActiveScene: ' + e.message); return null; }
+}
+
+// Аудио-настройки активной сцены применяются к визуализатору даже если панель
+// не открывали: у каждой сцены свои бары/splash/цвет.
+let sceneAudioSyncTimer = 0;
+function scheduleSceneAudioSync() {
+  clearTimeout(sceneAudioSyncTimer);
+  sceneAudioSyncTimer = setTimeout(() => { syncSceneAudio(); }, 500);
+}
+async function syncSceneAudio() {
+  const sc = await fetchActiveScene();
+  const next = sc ? buildSceneAudioOverlay(sc.properties, sc.values) : {};
+  const changed = JSON.stringify(next) !== JSON.stringify(sceneAudioOverlay);
+  sceneAudioOverlay = next;
+  if (changed) applyVisualizerWithOverlay(readSettings());
+}
+
+async function loadSceneProps() {
+  const box = document.querySelector('[data-sceneprops]');
+  if (!box) return;
+  if (sceneState.loading) return;
+  sceneState.loading = true;
+  try {
+    const sc = await fetchActiveScene();
+    if (!sc) {
+      sceneState.id = null;
+      sceneState.properties = [];
+      sceneState.values = {};
+      sceneAudioOverlay = {};
+      box.innerHTML = '<div class="ymwp-we-info">Сейчас включены не сцена, а видео-обои. ' +
+        'Выберите сцену во вкладке «Сцены WE» — её настройки появятся здесь.</div>';
+      applyVisualizerWithOverlay(readSettings());
+      sceneState.loading = false;
+      return;
+    }
+    sceneState.id = sc.id;
+    sceneState.title = sc.title;
+    sceneState.properties = sc.properties;
+    sceneState.values = sc.values;
+    sceneState.audio = sc.audio;
+    sceneAudioOverlay = buildSceneAudioOverlay(sc.properties, sc.values);
+    renderSceneProps();
+    applyVisualizerWithOverlay(readSettings());
+    logstep('scene props loaded: ' + sc.id + ', свойств: ' + sc.properties.length);
+  } catch (e) {
+    logstep('loadSceneProps failed: ' + e.message);
+    box.innerHTML = '<div class="ymwp-we-info">Ошибка: ' + esc(e.message) + '</div>';
+  }
+  sceneState.loading = false;
+}
+
+function renderSceneProps() {
+  const box = document.querySelector('[data-sceneprops]');
+  if (!box) return;
+  if (!sceneState.id) { box.innerHTML = '<div class="ymwp-we-info">Сцена не активна.</div>'; return; }
+  if (!sceneState.properties.length) {
+    box.innerHTML = '<div class="ymwp-we-info">У этой сцены нет пользовательских настроек.</div>';
+    return;
+  }
+  const rows = [];
+  for (const p of sceneState.properties) {
+    if (!sceneConditionHolds(p.condition)) continue;
+    if (p.type === 'group') {
+      rows.push(`<div class="ymwp-sp-group">${esc(p.label)}</div>`);
+      continue;
+    }
+    const v = sceneState.values[p.key];
+    const disabled = !p.supported;
+    const badge = disabled ? '<span class="ymwp-badge is-off">не поддерживается</span>' : '';
+    const hint = disabled
+      ? '<div class="ymwp-hint">В сцене этим управляет скрипт — мод не исполняет скрипты сцен</div>'
+      : '';
+    if (p.type === 'bool') {
+      rows.push(`<div class="ymwp-row${disabled ? ' is-disabled' : ''}">
+        <label class="ymwp-toggle-row">
+          <div class="ymwp-label">${esc(p.label)} ${badge}</div>
+          <span class="ymwp-switch"><input type="checkbox" data-sp="${esc(p.key)}" data-sptype="bool" ${v ? 'checked' : ''}${disabled ? ' disabled' : ''}><span></span></span>
+        </label>
+        ${hint}
+      </div>`);
+    } else if (p.type === 'combo') {
+      const opts = (p.options || []).map((o) =>
+        `<option value="${esc(o.value)}"${String(v) === String(o.value) ? ' selected' : ''}>${esc(o.label)}</option>`
+      ).join('');
+      rows.push(`<div class="ymwp-row${disabled ? ' is-disabled' : ''}">
+        <div class="ymwp-label">${esc(p.label)} ${badge}</div>
+        ${hint}
+        <select class="ymwp-select" data-sp="${esc(p.key)}" data-sptype="combo"${disabled ? ' disabled' : ''}>${opts}</select>
+      </div>`);
+    } else if (p.type === 'color') {
+      const hex = hexFromColorValue(v) || '#ffffff';
+      rows.push(`<div class="ymwp-row ympw-toggle-row${disabled ? ' is-disabled' : ''}">
+        <div class="ymwp-label">${esc(p.label)} ${badge}</div>
+        <div class="ymwp-color-wrap">
+          <input type="color" data-sp="${esc(p.key)}" data-sptype="color" value="${hex}"${disabled ? ' disabled' : ''}>
+          <input type="text" class="ymwp-hex" data-sp="${esc(p.key)}" data-sptype="colorhex" value="${hex}" maxlength="7"${disabled ? ' disabled' : ''}>
+        </div>
+        ${hint}
+      </div>`);
+    } else if (p.type === 'slider') {
+      const min = p.min === undefined ? 0 : p.min;
+      const max = p.max === undefined ? 100 : p.max;
+      const step = p.step === undefined ? 0.1 : p.step;
+      rows.push(`<div class="ymwp-row${disabled ? ' is-disabled' : ''}">
+        <div class="ymwp-row-top"><span>${esc(p.label)} ${badge}</span><output>${v}</output></div>
+        ${hint}
+        <input type="range" data-sp="${esc(p.key)}" data-sptype="slider" min="${min}" max="${max}" step="${step}" value="${v}"${disabled ? ' disabled' : ''}>
+      </div>`);
+    } else if (p.type === 'textinput') {
+      rows.push(`<div class="ymwp-row${disabled ? ' is-disabled' : ''}">
+        <div class="ymwp-label">${esc(p.label)} ${badge}</div>
+        ${hint}
+        <input type="text" class="ymwp-sp-text" data-sp="${esc(p.key)}" data-sptype="text" value="${esc(v)}"${disabled ? ' disabled' : ''}>
+      </div>`);
+    }
+  }
+  const hasAudio = sceneState.properties.some((p) => p.audio);
+  box.innerHTML =
+    `<div class="ymwp-sp-title">Настройки сцены${sceneState.title ? ': ' + esc(sceneState.title) : ''}</div>` +
+    (hasAudio ? '<div class="ymwp-hint" style="margin:2px 0 8px">Аудио-настройки сцены (бары, stereo, splash, цвет) ' +
+      'применяются к визуализатору и запоминаются для этой сцены.</div>' : '') +
+    (rows.length ? rows.join('') : '<div class="ymwp-we-info">Все настройки этой сцены управляются скриптами и не поддерживаются.</div>');
+}
+
+async function handleScenePropChange(el, key) {
+  const type = el.getAttribute('data-sptype');
+  let value;
+  if (type === 'bool') value = !!el.checked;
+  else if (type === 'slider') value = Number(el.value);
+  else if (type === 'color') {
+    value = colorValueFromHex(el.value);
+    const hex = el.parentElement && el.parentElement.querySelector('.ymwp-hex');
+    if (hex) hex.value = el.value;
+  } else if (type === 'colorhex') {
+    const hex = '#' + String(el.value || '').replace('#', '');
+    if (!/^#[0-9a-f]{6}$/i.test(hex)) return;
+    value = colorValueFromHex(hex);
+    const picker = el.parentElement && el.parentElement.querySelector('input[type=color]');
+    if (picker) picker.value = hex;
+  } else value = String(el.value);
+
+  sceneState.values[key] = value;
+  try {
+    await ipcRenderer.invoke('ymwp:scene-user-set', sceneState.id, key, value);
+  } catch (e) { logstep('scene-user-set failed: ' + e.message); }
+
+  // 1) видимость слоёв сцены (костюмы, линзы, часы и т.п.)
+  try { if (wescene) wescene.applyUserProps({ [key]: value }); } catch (e) {}
+
+  // 2) аудио-свойства сцены -> визуализатор
+  const prop = sceneState.properties.find((p) => p.key === key);
+  if (prop && prop.audio) {
+    sceneAudioOverlay = buildSceneAudioOverlay(sceneState.properties, sceneState.values);
+    applyVisualizerWithOverlay(readSettings());
+  }
+  // 3) если свойство влияет на видимость других (условия) — перерисовать список
+  if (prop && sceneState.properties.some((p) => p.condition && p.condition.indexOf(key) >= 0)) {
+    renderSceneProps();
+  }
+}
+
 function open() {
   mount();
   const holder = document.getElementById('ymwp-panel-root');
@@ -1129,6 +1415,7 @@ function open() {
   applyToDom(readSettings());
   if (currentTab === 'we') setTimeout(loadWePanel, 30);
   if (currentTab === 'vis') setTimeout(updateVisStatus, 120);
+  if (currentTab === 'scene') setTimeout(loadSceneProps, 50);
   logstep('panel opened');
 }
 
@@ -1290,6 +1577,7 @@ async function handleWeAction(action, el) {
     const res = await ipcRenderer.invoke('ymwp:set-wallpaper', { type: 'scene', id: arg });
     if (res && res.ok) showToast('Сцена включена');
     else showToast('Не удалось включить сцену');
+    setTimeout(() => { loadSceneProps(); syncSceneAudio(); }, 1200);
     return;
   }
   if (cmd === 'delete') {
@@ -1345,6 +1633,10 @@ function resetAll() {
 }
 
 module.exports = { open, close, resetAll, applyToDom, readSettings };
+
+// ---------- аудио-настройки активной сцены при старте ----------
+setTimeout(() => { try { scheduleSceneAudioSync(); } catch (e) {} }, 2500);
+setTimeout(() => { try { scheduleSceneAudioSync(); } catch (e) {} }, 8000);
 
 // ---------- живое применение settings.json ----------
 // Правка файла руками (или из скрипта) подхватывается без перезапуска

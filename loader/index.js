@@ -424,6 +424,73 @@ app.whenReady().then(() => {
     }
   });
 
+  // ---------- Настройки конкретной сцены (user properties из project.json) ----------
+  // Хранятся отдельно от общих настроек мода:
+  //   %APPDATA%\ym-live-wallpaper\scenes\<id>\user.json
+  function sceneDir(id) {
+    return path.join(SCENES_DIR, String(id || '').replace(/[^\w\-]+/g, '_'));
+  }
+  function readSceneBundle(id) {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(sceneDir(id), 'bundle.json'), 'utf8').replace(/^\uFEFF/, ''));
+    } catch (e) { return null; }
+  }
+  function readSceneUser(id) {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(sceneDir(id), 'user.json'), 'utf8').replace(/^\uFEFF/, ''));
+    } catch (e) { return {}; }
+  }
+  function sceneDefaults(bundle) {
+    const out = {};
+    for (const p of (bundle && bundle.properties) || []) {
+      if (p.type === 'group') continue;
+      out[p.key] = p.value === undefined ? '' : p.value;
+    }
+    return out;
+  }
+
+  ipcMain.handle('ymwp:scene-props', (e, id) => {
+    const bundle = readSceneBundle(id);
+    if (!bundle) return { ok: false, error: 'сцена не найдена' };
+    return {
+      ok: true,
+      id,
+      title: bundle.title || '',
+      stats: bundle.stats || {},
+      audio: bundle.audio || {},
+      properties: bundle.properties || [],
+      values: Object.assign(sceneDefaults(bundle), readSceneUser(id))
+    };
+  });
+
+  ipcMain.handle('ymwp:scene-user-get', (e, id) => {
+    const bundle = readSceneBundle(id);
+    if (!bundle) return { ok: false, values: {} };
+    return { ok: true, values: Object.assign(sceneDefaults(bundle), readSceneUser(id)) };
+  });
+
+  ipcMain.handle('ymwp:scene-user-set', (e, id, key, value) => {
+    try {
+      const dir = sceneDir(id);
+      if (!fs.existsSync(path.join(dir, 'bundle.json'))) return { ok: false, error: 'сцена не найдена' };
+      const cur = readSceneUser(id);
+      cur[String(key)] = value;
+      fs.writeFileSync(path.join(dir, 'user.json'), JSON.stringify(cur, null, 2));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
+  ipcMain.handle('ymwp:scene-user-reset', (e, id) => {
+    try {
+      fs.rmSync(path.join(sceneDir(id), 'user.json'), { force: true });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+
   ipcMain.handle('ymwp:scene-file', (e, id, rel) => {
     try {
       const root = path.join(SCENES_DIR, String(id || '').replace(/[^\w\-]+/g, '_'));

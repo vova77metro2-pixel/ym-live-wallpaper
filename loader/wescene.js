@@ -400,6 +400,20 @@ function applyLayout() {
   st.pxW = w; st.pxH = h; st.dpr = dpr;
 }
 
+// Видимость слоя: либо статическая, либо привязана к настройке сцены
+// (user property из project.json). Так в сценах WE включаются/выключаются
+// костюмы, линзы, часы и т.п.
+function layerVisible(l) {
+  if (!l) return false;
+  if (!l.visibleUser) return !!l.visible;
+  const raw = st && st.userProps ? st.userProps[l.visibleUser] : undefined;
+  if (raw === undefined) return false;
+  if (l.visibleMode === 'eq' && l.visibleCond !== null && l.visibleCond !== undefined && l.visibleCond !== '') {
+    return String(raw) === String(l.visibleCond);
+  }
+  return !!raw;
+}
+
 function frame(ts) {
   if (!st) return;
   st.raf = requestAnimationFrame(frame);
@@ -440,7 +454,7 @@ function frame(ts) {
 
   const layerSet = [];
   for (const l of b.layers) {
-    if (!l.visible) continue;
+    if (!layerVisible(l)) continue;
     if (l.kind === 'image' && !l.image && !l.builtin) continue;
     if (l.kind === 'solid') continue;
     layerSet.push(l);
@@ -448,7 +462,7 @@ function frame(ts) {
   const solids = b.layers.filter((l) => l.kind === 'solid' && l.visible);
 
   for (const l of b.layers) {
-    if (!l.visible) continue;
+    if (!layerVisible(l)) continue;
     const p = l.parallax || [1, 1];
     const offX = -mx * p[0] * parallaxStrength * viewW * 0.16;
     const offY = -my * p[1] * parallaxStrength * viewH * 0.16;
@@ -519,7 +533,7 @@ function frame(ts) {
   // частицы поверх своих слоёв (рисуем в порядке слоёв)
   for (const pl of st.particles) {
     const l = pl.layer;
-    if (!l.visible) continue;
+    if (!layerVisible(l)) continue;
     if (!st.settings.particles) continue;
     const p = l.parallax || [1, 1];
     const offX = -mx * p[0] * parallaxStrength * viewW * 0.16;
@@ -597,11 +611,23 @@ async function mount(id, opts) {
     particles: [],
     mouse: { x: 0.5, y: 0.5 },
     settings: Object.assign({ parallax: 100, opacity: 100, zoom: 1, sound: 100, particles: true }, opts2.settings || {}),
+    userProps: {},
     paused: false,
     sounds: [],
     raf: 0,
     last: 0
   };
+
+  // настройки этой сцены: значения по умолчанию из project.json + то, что
+  // пользователь менял в панели (scenes/<id>/user.json)
+  try {
+    const res = await ipcRenderer.invoke('ymwp:scene-user-get', id);
+    if (res && res.ok && res.values) st.userProps = Object.assign({}, res.values);
+  } catch (e) {}
+  for (const p of bundle.properties || []) {
+    if (p.type === 'group') continue;
+    if (st.userProps[p.key] === undefined) st.userProps[p.key] = p.value;
+  }
 
   // текстуры (через IPC -> Blob -> ImageBitmap, CSP страницы не мешает)
   const urls = new Set();
@@ -711,7 +737,18 @@ function applySettings(s) {
   } catch (e) {}
 }
 
+// Применить настройки сцены, пришедшие из панели (без перезапуска)
+function applyUserProps(values) {
+  if (!st || !values) return;
+  Object.assign(st.userProps, values);
+  log('scene: настройки сцены обновлены (' + Object.keys(values).join(', ') + ')');
+}
+
+function getUserProps() {
+  return st ? Object.assign({}, st.userProps) : {};
+}
+
 function isMounted() { return !!st; }
 function currentId() { return st ? st.id : null; }
 
-module.exports = { mount, unmount, applySettings, isMounted, currentId };
+module.exports = { mount, unmount, applySettings, applyUserProps, getUserProps, isMounted, currentId };

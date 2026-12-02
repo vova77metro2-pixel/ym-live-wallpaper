@@ -384,15 +384,64 @@ function parseColor(s, def) {
   while (p.length < 3) p.push(1);
   return p.map((v) => (Number.isFinite(v) ? v : 1));
 }
-// visible может быть true/false или {user:'prop', value:bool}
-function visibleValue(v) {
-  if (v === undefined || v === null) return true;
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'object') return v.value !== false;
-  return true;
+// visible может быть true/false или объектом-привязкой к user property:
+//   {user:'lensflareenabled', value:true}                 -> показывать, если свойство истинно
+//   {user:{name:'suit', condition:'2'}, value:false}      -> показывать, если свойство == condition
+//   {value:false}                                          -> статически скрыт
+function parseVisible(v, propType) {
+  const out = { visible: true, visibleUser: null, visibleCond: null, visibleMode: null };
+  if (v === undefined || v === null) return out;
+  if (typeof v === 'boolean') { out.visible = v; return out; }
+  if (typeof v !== 'object') return out;
+  out.visible = v.value !== false;
+  // Явное условие: показывать, когда свойство равно condition
+  if (v.user && typeof v.user === 'object' && v.user.name) {
+    out.visibleUser = String(v.user.name);
+    out.visibleCond = v.user.condition === undefined ? null : String(v.user.condition);
+    out.visibleMode = out.visibleCond === null ? 'bool' : 'eq';
+    return out;
+  }
+  // Строковая привязка: value — состояние слоя на момент сохранения сцены.
+  // Для bool-свойства это «видим, когда включено», для combo/slider — равенство.
+  if (typeof v.user === 'string' && v.user) {
+    out.visibleUser = v.user;
+    if (propType === 'combo' || propType === 'slider' || propType === 'textinput') {
+      out.visibleCond = String(v.value);
+      out.visibleMode = 'eq';
+    } else {
+      out.visibleMode = 'bool';
+    }
+  }
+  return out;
 }
 // Убирает расширение и нормализует слэши
 function normName(n) { return String(n || '').replace(/\\/g, '/'); }
+
+// HTML из текста свойств сцены -> обычная подпись
+function cleanLabel(html, fallback) {
+  let s = String(html === undefined ? '' : html);
+  s = s.replace(/<[^>]*>/g, ' ');
+  s = s.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+  s = s.replace(/\s+/g, ' ').trim();
+  return s || fallback || '';
+}
+// Условие видимости свойства, например "countdownenabled.value==true"
+function conditionHolds(cond, values) {
+  if (!cond) return true;
+  const m = /^([\w.]+)\.value\s*==\s*(.+)$/.exec(String(cond).trim());
+  if (!m) return true;
+  const key = m[1].split('.').pop();
+  let expect = m[2].trim();
+  const cur = values[key];
+  if (/^true$/i.test(expect)) return !!cur;
+  if (/^false$/i.test(expect)) return !cur;
+  expect = expect.replace(/^['"]|['"]$/g, '');
+  return String(cur) === expect;
+}
+
+// Технические свойства, которые не имеет смысла показывать в панели
+const HIDDEN_PROPS = /^(authorInformation|schemecolor|schemecolor_?|.*_texture|.*thumbnail)$/i;
 
 // Встроенные текстуры движка WE, которых нет в pkg — рендер нарисует их сам.
 const BUILTIN_PREFIX = /^(util\/|particle\/)/;
@@ -401,7 +450,7 @@ function buildSceneBundle(pkg, projectJson, opts) {
   opts = opts || {};
   const scene = JSON.parse(pkg.read('scene.json').toString('utf8'));
   const gen = scene.general || {};
-  const props = (projectJson && projectJson.general && projectJson.general.properties) || {};
+  const projectProps = (projectJson && projectJson.general && projectJson.general.properties) || {};
 
   const assets = [];             // {name, ext, data}
   const assetByKey = new Map();  // исходный путь в pkg -> имя файла в bundle
@@ -495,7 +544,13 @@ function buildSceneBundle(pkg, projectJson, opts) {
       scale: parseVec(o.scale, [1, 1, 1]),
       angles: parseVec(o.angles, [0, 0, 0]),
       parallax: parseVec(o.parallaxDepth, [1, 1, 1]).slice(0, 2),
-      visible: visibleValue(o.visible),
+      ...(() => {
+        const pv = parseVisible(o.visible);
+        const ptype = pv.visibleUser && projectProps[pv.visibleUser]
+          ? String(projectProps[pv.visibleUser].type || '') : '';
+        const v2 = parseVisible(o.visible, ptype);
+        return { visible: v2.visible, visibleUser: v2.visibleUser, visibleCond: v2.visibleCond, visibleMode: v2.visibleMode };
+      })(),
       alpha: num(o.alpha, 1),
       color: parseColor(o.color, [1, 1, 1])
     };
@@ -659,9 +714,48 @@ function buildSceneBundle(pkg, projectJson, opts) {
     }
   }
 
+  // --- пользовательские настройки сцены (панель WE из project.json) ---
+  // Какие свойства реально влияют на картинку — видно по привязкам visible у слоёв.
+  const usedByVisible = new Set();
+  for (const o of scene.objects || []) {
+    const v = parseVisible(o.visible);
+    if (v.visibleUser) usedByVisible.add(v.visibleUser);
+  }
+  const AUDIO_KEYS = new Set([
+    'audiobarscolor', 'backgroundaudiobarsenabled',
+    'audiolateralstereoenabled', 'audiosplashbackgroundenabled'
+  ]);
+  const sceneProps = [];
+  for (const [key, p] of Object.entries(projectProps)) {
+    if (!p || typeof p !== 'object') continue;
+    if (HIDDEN_PROPS.test(key)) continue;
+    const type = String(p.type || '').toLowerCase();
+    if (!/^(bool|color|slider|combo|textinput|group)$/.test(type)) continue;
+    const audio = AUDIO_KEYS.has(key);
+    const supported = audio || usedByVisible.has(key);
+    const item = {
+      key,
+      label: cleanLabel(p.text, key),
+      type,
+      value: p.value,
+      order: num(p.order, 999),
+      audio,
+      supported,
+      condition: p.condition || null
+    };
+    if (p.min !== undefined) item.min = num(p.min, 0);
+    if (p.max !== undefined) item.max = num(p.max, 1);
+    if (p.step !== undefined) item.step = num(p.step, 0.1);
+    if (Array.isArray(p.options)) {
+      item.options = p.options.map((o) => ({ label: cleanLabel(o.label, String(o.value)), value: o.value }));
+    }
+    sceneProps.push(item);
+  }
+  sceneProps.sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label));
+
   // --- параметры аудио-реактивности из project.json ---
   function propValue(name, def) {
-    const p = props[name];
+    const p = projectProps[name];
     if (!p) return def;
     return p.value;
   }
@@ -677,9 +771,10 @@ function buildSceneBundle(pkg, projectJson, opts) {
   const cam = scene.camera || {};
   const ortho = gen.orthogonalprojection || {};
   const bundle = {
-    version: 1,
+    version: 2,
     title: (projectJson && projectJson.title) || '',
     id: String((projectJson && projectJson.workshopid) || ''),
+    properties: sceneProps,
     camera: {
       clearColor: parseColor(gen.clearcolor, [0, 0, 0]),
       clearEnabled: gen.clearenabled !== false,
