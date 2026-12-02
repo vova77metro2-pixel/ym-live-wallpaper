@@ -660,24 +660,12 @@ async function mount(id, opts) {
     st.particles.push(new ParticleLayer(l, img));
   }
 
-  // звук сцены (blob-URL, чтобы не зависеть от CSP на media-src).
-  // Не больше 4 дорожек: у некоторых сцен их полтора десятка, и все сразу
-  // звучат как каша.
-  if (st.settings.sound > 0) {
-    const sndList = (bundle.sounds || []).filter((x) => x.visible && x.volume > 0.02).slice(0, 4);
-    for (const s of sndList) {
-      try {
-        const bytes = await loadBytes(id, s.file);
-        if (!bytes) continue;
-        const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
-        const a = new Audio(url);
-        a.loop = true;
-        a.volume = Math.max(0, Math.min(1, s.volume * st.settings.sound / 100));
-        a.play().catch(() => {});
-        st.sounds.push(a);
-      } catch (e) {}
-    }
-  }
+  // Звук сцены грузим лениво: ползунок «Звук сцены» может быть на нуле,
+  // а включают его уже после монтирования — раньше дорожки грузились один раз
+  // при старте, поэтому регулятор «не работал».
+  st.soundLoaded = false;
+  st.soundLoading = false;
+  if (st.settings.sound > 0) await ensureSceneSounds();
 
   window.addEventListener('mousemove', onMouse, { passive: true });
   window.addEventListener('resize', applyLayout);
@@ -687,6 +675,55 @@ async function mount(id, opts) {
   log('scene: смонтирована ' + id + ' (' + bundle.layers.length + ' слоёв, ' +
     st.particles.length + ' систем частиц, ' + st.images.size + ' текстур)');
   return { ok: true, stats: bundle.stats || {}, title: bundle.title || '' };
+}
+
+// Загрузка дорожек сцены (не больше 4: у некоторых сцен их полтора десятка,
+// и все сразу звучат как каша). Вызывается и при монтировании, и когда
+// пользователь впервые поднимает ползунок.
+async function ensureSceneSounds() {
+  if (!st || st.soundLoaded || st.soundLoading) return;
+  st.soundLoading = true;
+  try {
+    const list = (st.bundle.sounds || []).filter((x) => x.visible && x.volume > 0.02).slice(0, 4);
+    for (const s of list) {
+      try {
+        const bytes = await loadBytes(st.id, s.file);
+        if (!bytes) continue;
+        const mime = /\.wav$/i.test(s.file) ? 'audio/wav' : /\.ogg$/i.test(s.file) ? 'audio/ogg' : 'audio/mpeg';
+        const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        const a = new Audio(url);
+        a.loop = true;
+        a.volume = 0;
+        a.play().catch((e) => log('scene: звук не запустился: ' + e.message));
+        st.sounds.push({ el: a, base: Math.max(0, Math.min(1, s.volume)), name: s.name || s.file });
+      } catch (e) { log('scene: звук ' + s.file + ': ' + e.message); }
+    }
+    st.soundLoaded = true;
+    log('scene: загружено звуков сцены: ' + st.sounds.length);
+    applySceneSoundLevel();
+    setTimeout(() => {
+      if (!st) return;
+      const info = st.sounds.map((s) => (s.name || 'sound') + ': paused=' + s.el.paused +
+        ' t=' + (s.el.currentTime || 0).toFixed(1) + ' vol=' + s.el.volume.toFixed(2)).join(' | ');
+      log('scene: состояние звука: ' + (info || '(нет дорожек)'));
+    }, 2500);
+  } finally {
+    st.soundLoading = false;
+  }
+}
+
+// Применение уровня громкости ко всем дорожкам на лету
+function applySceneSoundLevel() {
+  if (!st) return;
+  const level = Math.max(0, Math.min(100, Number(st.settings.sound) || 0));
+  for (const s of st.sounds) {
+    try {
+      const v = Math.max(0, Math.min(1, s.base * level / 100));
+      s.el.volume = v;
+      if (level > 0) { if (s.el.paused) s.el.play().catch(() => {}); }
+      else if (!s.el.paused) s.el.pause();
+    } catch (e) {}
+  }
 }
 
 function onMouse(e) {
@@ -704,7 +741,9 @@ function unmount() {
     return;
   }
   cancelAnimationFrame(st.raf);
-  for (const a of st.sounds) { try { a.pause(); a.src = ''; } catch (e) {} }
+  for (const s of st.sounds) {
+    try { s.el.pause(); if (s.el.src) URL.revokeObjectURL(s.el.src); s.el.src = ''; } catch (e) {}
+  }
   if (st.canvas && st.canvas.parentElement) st.canvas.parentElement.removeChild(st.canvas);
   window.removeEventListener('mousemove', onMouse);
   window.removeEventListener('resize', applyLayout);
@@ -717,7 +756,16 @@ function applySettings(s) {
   if (s.sceneParallax !== undefined) st.settings.parallax = Number(s.sceneParallax);
   if (s.sceneOpacity !== undefined) st.settings.opacity = Number(s.sceneOpacity);
   if (s.sceneZoom !== undefined) st.settings.zoom = Number(s.sceneZoom) / 100;
-  if (s.sceneSound !== undefined) st.settings.sound = Number(s.sceneSound);
+  if (s.sceneSound !== undefined) {
+    st.settings.sound = Number(s.sceneSound);
+    if (st.settings.sound > 0) {
+      ensureSceneSounds();          // первый раз — подгрузит дорожки
+      applySceneSoundLevel();
+    } else {
+      applySceneSoundLevel();       // 0 — просто пауза
+      log('scene: звук сцены выключен');
+    }
+  }
   if (s.sceneParticles !== undefined) st.settings.particles = !!s.sceneParticles;
 
   // Тот же набор фильтров, что применяется к видео-обоям, иначе сцена

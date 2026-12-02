@@ -163,10 +163,14 @@ async function inject() {
     const isScene = cfg && cfg.wallpaperType === 'scene' && cfg.scene && cfg.scene.id;
     if (isScene) {
       if (!sceneMod) { logstep('scene: модуль не загружен'); return; }
+      const s0 = settingsMod ? settingsMod.readSettings() : {};
       const res = await sceneMod.mount(cfg.scene.id, {
         settings: {
-          parallax: 100, opacity: 100, zoom: 1, sound: 100,
-          particles: true
+          parallax: s0.sceneParallax === undefined ? 100 : Number(s0.sceneParallax),
+          opacity: s0.sceneOpacity === undefined ? 100 : Number(s0.sceneOpacity),
+          zoom: (s0.sceneZoom === undefined ? 100 : Number(s0.sceneZoom)) / 100,
+          sound: s0.sceneSound === undefined ? 0 : Number(s0.sceneSound),
+          particles: s0.sceneParticles !== false
         }
       });
       logstep('scene mount: ' + JSON.stringify(res));
