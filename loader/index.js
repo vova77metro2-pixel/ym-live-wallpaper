@@ -286,16 +286,23 @@ app.whenReady().then(() => {
 
       if (host === 'we-preview') {
         const id = String(parts[0] || '');
-        const wdir = weimport.workshopDir();
-        if (!wdir || !/^[\w\-]+$/.test(id)) return new Response('no preview', { status: 404 });
-        const dir = path.join(wdir, id);
-        let names = [];
-        try { names = fs.readdirSync(dir); } catch (e) { return new Response('no preview', { status: 404 }); }
-        for (const name of names) {
-          if (/^preview\.(gif|jpg|jpeg|png|webp)$/i.test(name)) {
-            return fileResponse(path.join(dir, name));
+        if (!/^[\w\-]+$/.test(id)) return new Response('no preview', { status: 404 });
+        // Ищем превью и в Workshop, и в локальных проектах WE (кэш на 10 сек,
+        // чтобы не сканировать библиотеки на каждый <img>)
+        const now = Date.now();
+        if (!global.__ymwpPreviewCache || now - global.__ymwpPreviewCache.at > 10000) {
+          try {
+            const list = weimport.listWorkshopItems(MOD_DIR);
+            const all = [...(list.items || []), ...(list.localProjects || [])];
+            const map = new Map();
+            for (const it of all) if (it.preview) map.set(it.id, it.preview);
+            global.__ymwpPreviewCache = { at: now, map };
+          } catch (e) {
+            global.__ymwpPreviewCache = { at: now, map: new Map() };
           }
         }
+        const file = global.__ymwpPreviewCache.map.get(id);
+        if (file) return fileResponse(file);
         return new Response('no preview', { status: 404 });
       }
 

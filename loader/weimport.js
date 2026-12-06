@@ -80,6 +80,248 @@ function workshopDir() {
   return null;
 }
 
+// ВСЕ папки workshop всех библиотек Steam (у многих несколько дисков,
+// и часть обоев лежит только во второй библиотеке).
+function workshopDirs() {
+  const out = [];
+  const seen = new Set();
+  for (const root of steamRoots()) {
+    const dir = path.join(root, 'steamapps', 'workshop', 'content', APPID_WALLPAPER_ENGINE);
+    if (!fs.existsSync(dir)) continue;
+    const key = path.resolve(dir).toLowerCase();   // Windows: без учёта регистра
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  return out;
+}
+
+// ---------- сам Wallpaper Engine: что там реально стоит ----------
+// WE хранит текущие и недавние обои в config.json:
+//   general.wallpaperconfig.selectedwallpapers  (сейчас на мониторах)
+//   general.wallpaperconfigrecent[]             (история)
+// Оттуда берём id обоев, которые пользователь действительно ставил —
+// их и показываем первыми, а не всю свалку Workshop.
+function weInstallDirs() {
+  const out = [];
+  const seen = new Set();
+  for (const root of steamRoots()) {
+    const dir = path.join(root, 'steamapps', 'common', 'wallpaper_engine');
+    if (!fs.existsSync(dir)) continue;
+    const key = path.resolve(dir).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  return out;
+}
+
+function wallpaperIdFromPath(file) {
+  const p = String(file || '').replace(/\\/g, '/');
+  const m = new RegExp('/workshop/content/' + APPID_WALLPAPER_ENGINE + '/(\\d+)').exec(p);
+  if (m) return m[1];
+  const mp = /\/projects\/(?:myprojects|defaultprojects)\/([^/]+)/.exec(p);
+  if (mp) return 'local-' + mp[1];
+  return null;
+}
+
+function readWeConfig() {
+  const res = { found: false, configPath: null, currentIds: [], recentIds: [], titles: {} };
+  for (const weDir of weInstallDirs()) {
+    const cfgPath = path.join(weDir, 'config.json');
+    let cfg;
+    try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch (e) { continue; }
+    res.found = true;
+    res.configPath = cfgPath;
+    const users = Object.keys(cfg).filter((k) => !k.startsWith('?'));
+    for (const u of users) {
+      const g = cfg[u] && cfg[u].general;
+      if (!g) continue;
+      const grab = (sel) => {
+        if (!sel || typeof sel !== 'object') return;
+        for (const mon of Object.values(sel)) {
+          if (!mon || !mon.file) continue;
+          const id = wallpaperIdFromPath(mon.file);
+          if (id && !res.currentIds.includes(id)) res.currentIds.push(id);
+        }
+      };
+      grab(g.wallpaperconfig && g.wallpaperconfig.selectedwallpapers);
+      for (const rec of g.wallpaperconfigrecent || []) {
+        const files = (rec.config && rec.config.selectedwallpapers) || {};
+        for (const mon of Object.values(files)) {
+          if (!mon || !mon.file) continue;
+          const id = wallpaperIdFromPath(mon.file);
+          if (id) {
+            if (!res.recentIds.includes(id)) res.recentIds.push(id);
+            if (rec.title && !res.titles[id]) res.titles[id] = rec.title;
+          }
+        }
+      }
+    }
+    break; // конфиг первого найденного WE достаточно
+  }
+  return res;
+}
+
+function projectPreview(dir, pj) {
+  const prevName = (pj && pj.preview) || 'preview.gif';
+  for (const cand of [prevName, 'preview.gif', 'preview.jpg', 'preview.png', 'preview.webp']) {
+    if (!cand) continue;
+    const p = path.join(dir, cand);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function projectPkg(dir) {
+  try {
+    const pkgFile = fs.readdirSync(dir).find((f) => /\.pkg$/i.test(f));
+    return pkgFile ? path.join(dir, pkgFile) : null;
+  } catch (e) { return null; }
+}
+
+// 18+ определяем по contentrating из project.json (так же, как WE)
+// Некоторые локальные проекты WE не пишут type — определяем по файлам
+function inferType(dir, pj) {
+  const t = String((pj && pj.type) || '').toLowerCase();
+  if (t) return t;
+  const file = String((pj && pj.file) || '');
+  if (/\.(mp4|webm|mov)$/i.test(file)) return 'video';
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (/\.pkg$/i.test(f)) return 'scene';
+      if (/\.(mp4|webm|mov)$/i.test(f)) return 'video';
+      if (/^scene\.json$/i.test(f)) return 'scene';
+    }
+  } catch (e) {}
+  return '';
+}
+
+function isNsfw(pj) {
+  const r = String((pj && pj.contentrating) || '').toLowerCase();
+  return r === 'mature' || r === 'questionable';
+}
+
+function listWorkshopItems(modDir) {
+  const dirs = workshopDirs();
+  const weCfg = readWeConfig();
+  const installedScenes = new Set();
+  try {
+    for (const d of fs.readdirSync(path.join(modDir || '.', 'scenes'))) installedScenes.add(d);
+  } catch (e) {}
+
+  const byId = new Map();
+  const libraries = [];
+  for (const wdir of dirs) {
+    let entries = [];
+    try { entries = fs.readdirSync(wdir, { withFileTypes: true }).filter((e) => e.isDirectory()); } catch (e) {}
+    libraries.push({ dir: wdir, count: entries.length });
+    for (const e of entries) {
+      if (byId.has(e.name)) continue;              // дубль из другой библиотеки
+      const dir = path.join(wdir, e.name);
+      const pj = readProject(dir);
+      if (!pj) continue;
+      const type = inferType(dir, pj);
+      byId.set(e.name, {
+        id: e.name,
+        title: pj.title || e.name,
+        type,
+        file: pj.file || '',
+        dir,
+        pkg: projectPkg(dir),
+        preview: projectPreview(dir, pj),
+        installed: type === 'video' ? null : installedScenes.has(e.name),
+        nsfw: isNsfw(pj),
+        rating: pj.contentrating || '',
+        tags: Array.isArray(pj.tags) ? pj.tags.slice(0, 3) : [],
+        local: false,
+        library: wdir,
+        inWE: false,
+        weOrder: 9999,
+        size: 0
+      });
+    }
+  }
+
+  // Локальные проекты самого WE (projects\myprojects, defaultprojects):
+  // сюда попадают обои, сделанные/импортированные вручную — их нет в Workshop.
+  const localItems = [];
+  for (const weDir of weInstallDirs()) {
+    for (const sub of ['myprojects', 'defaultprojects']) {
+      const base = path.join(weDir, 'projects', sub);
+      let entries = [];
+      try { entries = fs.readdirSync(base, { withFileTypes: true }).filter((e) => e.isDirectory()); } catch (e) { continue; }
+      for (const e of entries) {
+        const dir = path.join(base, e.name);
+        const pj = readProject(dir);
+        if (!pj) continue;
+        const type = inferType(dir, pj);
+        const id = 'local-' + e.name;
+        if (byId.has(id)) continue;
+        const item = {
+          id,
+          title: pj.title || e.name,
+          type,
+          file: pj.file || '',
+          dir,
+          pkg: projectPkg(dir),
+          preview: projectPreview(dir, pj),
+          installed: false,
+          nsfw: isNsfw(pj),
+          rating: pj.contentrating || '',
+          tags: Array.isArray(pj.tags) ? pj.tags.slice(0, 3) : [],
+          local: true,
+          localKind: sub,
+          library: base,
+          inWE: false,
+          weOrder: 9999,
+          size: 0
+        };
+        byId.set(id, item);
+        localItems.push(item);
+      }
+    }
+  }
+
+  // Помечаем обои, которые реально стоят/стояли в WE — они первые в списке
+  weCfg.currentIds.forEach((id, i) => {
+    const it = byId.get(id);
+    if (it) { it.inWE = true; it.weCurrent = true; it.weOrder = -100 + i; }
+  });
+  weCfg.recentIds.forEach((id, i) => {
+    const it = byId.get(id);
+    if (it && !it.inWE) { it.inWE = true; it.weOrder = i; }
+  });
+  // Если что-то стоит в WE, но папки нет среди найденных — покажем как «не найдено»
+  const missing = [];
+  for (const id of [...weCfg.currentIds, ...weCfg.recentIds]) {
+    if (byId.has(id)) continue;
+    if (missing.some((m) => m.id === id)) continue;
+    missing.push({ id, title: weCfg.titles[id] || ('обои ' + id), missing: true });
+  }
+
+  const items = [...byId.values()].sort((a, b) => {
+    if (a.inWE !== b.inWE) return a.inWE ? -1 : 1;
+    if (a.inWE && b.inWE) return a.weOrder - b.weOrder;
+    return String(a.title).localeCompare(String(b.title));
+  });
+
+  return {
+    workshopDirs: dirs,
+    workshopDir: dirs[0] || null,
+    libraries,
+    we: {
+      found: weCfg.found,
+      configPath: weCfg.configPath,
+      currentCount: weCfg.currentIds.length,
+      recentCount: weCfg.recentIds.length
+    },
+    localProjects: localItems,
+    missing,
+    items
+  };
+}
+
 // ---------- список установленных обоев ----------
 function readProject(dir) {
   try {
@@ -102,51 +344,6 @@ function dirSize(dir) {
   };
   walk(dir);
   return total;
-}
-
-function listWorkshopItems(modDir) {
-  const wdir = workshopDir();
-  const out = { workshopDir: wdir, items: [] };
-  if (!wdir) return out;
-  const installedScenes = new Set();
-  try {
-    for (const d of fs.readdirSync(path.join(modDir || '.', 'scenes'))) installedScenes.add(d);
-  } catch (e) {}
-
-  let dirs = [];
-  try { dirs = fs.readdirSync(wdir, { withFileTypes: true }).filter((e) => e.isDirectory()); } catch (e) {}
-  for (const e of dirs) {
-    const dir = path.join(wdir, e.name);
-    const pj = readProject(dir);
-    if (!pj) continue;
-    const type = String(pj.type || '').toLowerCase();
-    let preview = null;
-    const prevName = pj.preview || 'preview.gif';
-    for (const cand of [prevName, 'preview.gif', 'preview.jpg', 'preview.png']) {
-      if (!cand) continue;
-      const p = path.join(dir, cand);
-      if (fs.existsSync(p)) { preview = p; break; }
-    }
-    let pkgPath = null;
-    try {
-      const pkgFile = fs.readdirSync(dir).find((f) => /\.pkg$/i.test(f));
-      if (pkgFile) pkgPath = path.join(dir, pkgFile);
-    } catch (err) {}
-    out.items.push({
-      id: e.name,
-      title: pj.title || e.name,
-      type,
-      file: pj.file || '',
-      dir,
-      pkg: pkgPath,
-      preview,
-      installed: type === 'video' ? null : installedScenes.has(e.name),
-      size: 0
-    });
-  }
-  // размеры считаем лениво (дорого) — только по запросу
-  out.items.sort((a, b) => String(a.title).localeCompare(String(b.title)));
-  return out;
 }
 
 // ---------- импорт ----------
@@ -267,6 +464,9 @@ function deleteScene(id, modDir) {
 module.exports = {
   steamRoots,
   workshopDir,
+  workshopDirs,
+  weInstallDirs,
+  readWeConfig,
   listWorkshopItems,
   importItem,
   importScene,

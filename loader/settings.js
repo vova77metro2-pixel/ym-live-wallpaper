@@ -818,6 +818,10 @@ const PANEL_CSS = `
 .ymwp-badge.is-off{background:rgba(255,59,48,.28)}
 .ymwp-we-info{font-size:11.5px;opacity:.6;line-height:1.4;padding:6px 2px}
 .ymwp-we-note{margin-top:6px;padding:9px 10px;background:rgba(255,255,255,.04);border-radius:10px;opacity:.55}
+.ymwp-we-nsfw{display:flex;align-items:center;gap:9px;font-size:12px;opacity:.8;margin:2px 0 10px;cursor:pointer;user-select:none}
+.ymwp-we-libs{font-size:10px;opacity:.45;line-height:1.35;word-break:break-all}
+.ymwp-badge.is-nsfw{background:rgba(255,59,48,.35)}
+.ymwp-we-card.is-missing{opacity:.55}
 /* ---------- настройки активной сцены ---------- */
 .ymwp-sp-title{font-size:12px;font-weight:600;opacity:.85;margin:12px 0 4px;
   padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.08)}
@@ -1030,6 +1034,11 @@ function mount() {
     const el = e.target;
     const spKeyC = el.getAttribute && el.getAttribute('data-sp');
     if (spKeyC) { handleScenePropChange(el, spKeyC); return; }
+    if (el.hasAttribute && el.hasAttribute('data-wensfw')) {
+      weState.hideNsfw = !!el.checked;
+      renderWeList();
+      return;
+    }
     const key = el.getAttribute && el.getAttribute('data-key');
     if (!key) return;
     if (el.getAttribute('data-type') === 'select') {
@@ -1455,7 +1464,7 @@ function updateVisStatus(verbose) {
 }
 
 // ---------- вкладка «Сцены WE» ----------
-const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [] };
+const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [], local: [], missing: [], we: null, libraries: [], hideNsfw: true };
 
 function setWeBody(html) {
   const body = document.querySelector('.ymwp-we-body');
@@ -1474,6 +1483,10 @@ async function loadWePanel(force) {
     ]);
     weState.scenes = Array.isArray(scenes) ? scenes : [];
     weState.items = (list && list.ok && list.items) ? list.items : [];
+    weState.local = (list && list.localProjects) || [];
+    weState.missing = (list && list.missing) || [];
+    weState.we = (list && list.we) || null;
+    weState.libraries = (list && list.libraries) || [];
     weState.loaded = true;
     weState.workshopDir = (list && list.workshopDir) || '';
   } catch (e) {
@@ -1511,16 +1524,25 @@ function sceneCard(s) {
 function itemCard(it) {
   const isWeb = /web/i.test(it.type);
   const supported = /scene|video/i.test(it.type);
-  const kind = isWeb ? 'Web' : (/scene/i.test(it.type) ? 'Сцена' : 'Видео');
+  const kind = isWeb ? 'Web' : (/scene/i.test(it.type) ? 'Сцена' : (/video/i.test(it.type) ? 'Видео' : 'Проект'));
+  // Превью: у сцен из Workshop оно по id, у локальных проектов WE — тоже по id
   const thumb = it.preview
     ? `<img class="ymwp-thumb" src="ymwp://we-preview/${esc(it.id)}" alt="">`
     : `<div class="ymwp-thumb ympw-thumb-empty">WE</div>`;
   const active = it.installed;
+  const badges = [
+    `<span class="ymwp-badge">${kind}</span>`,
+    it.inWE ? '<span class="ymwp-badge is-on">в Wallpaper Engine</span>' : '',
+    it.local ? '<span class="ymwp-badge">локальные</span>' : '',
+    active ? '<span class="ymwp-badge is-on">установлено</span>' : '',
+    it.nsfw ? '<span class="ymwp-badge is-nsfw">18+</span>' : '',
+    supported ? '' : '<span class="ymwp-badge is-off">не поддерживается</span>'
+  ].filter(Boolean).join(' ');
   return `<div class="ymwp-we-card">
     ${thumb}
     <div class="ymwp-we-meta">
       <div class="ymwp-we-title">${esc(it.title || it.id)}</div>
-      <div class="ymwp-we-sub"><span class="ymwp-badge">${kind}</span>${active ? ' <span class="ymwp-badge is-on">установлено</span>' : ''}${supported ? '' : ' <span class="ymwp-badge is-off">не поддерживается</span>'}</div>
+      <div class="ymwp-we-sub">${badges}</div>
     </div>
     <div class="ymwp-we-actions">
       ${supported ? `<button class="ymwp-mini is-primary" data-we="install:${esc(it.id)}">${active ? 'Переустановить' : 'Установить'}</button>` : ''}
@@ -1529,16 +1551,26 @@ function itemCard(it) {
 }
 
 function renderWeList() {
-  const S = readSettings();
   const q = weState.filter.toLowerCase();
+  const match = (it) => !q ||
+    String(it.title || '').toLowerCase().includes(q) || String(it.id).includes(q);
+  const byType = (it) => {
+    if (weState.tab === 'scenes' && !/scene/i.test(it.type)) return false;
+    if (weState.tab === 'videos' && !/video/i.test(it.type)) return false;
+    if (weState.tab === 'web' && !/web/i.test(it.type)) return false;
+    return true;
+  };
+  const hideNsfw = weState.hideNsfw !== false;
+
   const scenes = weState.scenes.filter((s) => !q || String(s.title || '').toLowerCase().includes(q));
-  const items = weState.items.filter((i) => {
-    if (weState.tab === 'scenes' && !/scene/i.test(i.type)) return false;
-    if (weState.tab === 'videos' && !/video/i.test(i.type)) return false;
-    if (weState.tab === 'web' && !/web/i.test(i.type)) return false;
-    if (!q) return true;
-    return String(i.title || '').toLowerCase().includes(q) || String(i.id).includes(q);
-  });
+
+  // 1. Что реально стоит/стояло в Wallpaper Engine (из его config.json)
+  const weItems = weState.items.filter((i) => i.inWE && byType(i) && match(i) && (!hideNsfw || !i.nsfw));
+  // 2. Локальные проекты WE (projects\myprojects) — их нет в Workshop
+  const localItems = weState.local.filter((i) => byType(i) && match(i) && (!hideNsfw || !i.nsfw));
+  // 3. Вся подписка Steam Workshop (без тех, что уже выше)
+  const workshopItems = weState.items.filter((i) => !i.inWE && !i.local && byType(i) && match(i) && (!hideNsfw || !i.nsfw));
+
   const tabs = [
     ['all', 'Все'],
     ['scenes', 'Сцены'],
@@ -1546,22 +1578,57 @@ function renderWeList() {
     ['web', 'Web']
   ].map(([k, l]) => `<button class="ymwp-tab${weState.tab === k ? ' is-active' : ''}" data-we="tab:${k}">${l}</button>`).join('');
 
+  const weInfo = weState.we && weState.we.found
+    ? `Wallpaper Engine найден: сейчас на мониторах ${weState.we.currentCount}, в истории ${weState.we.recentCount}`
+    : 'Wallpaper Engine не найден (не установлен или не запускался) — показываю Steam Workshop';
+  const libs = (weState.libraries || []).map((l) => esc(l.dir) + ' (' + l.count + ')').join('<br>');
+
+  const sect = (title, list) => `
+    <div class="ymwp-we-section">
+      <div class="ymwp-we-sect-title">${title}</div>
+      ${list.length ? list.map(itemCard).join('') : '<div class="ymwp-we-info">Пусто.</div>'}
+    </div>`;
+
+  const missingRows = (weState.missing || []).map((m) => `
+    <div class="ymwp-we-card is-missing">
+      <div class="ymwp-thumb ympw-thumb-empty">?</div>
+      <div class="ymwp-we-meta">
+        <div class="ymwp-we-title">${esc(m.title)}</div>
+        <div class="ymwp-we-sub"><span class="ymwp-badge is-off">папка обоев не найдена в библиотеках Steam</span></div>
+      </div>
+    </div>`).join('');
+
   const html = `
     <div class="ymwp-we-search">
       <input type="text" class="ymwp-search-input" data-weinput placeholder="Поиск по названию…" value="${esc(weState.filter)}">
       <div class="ymwp-we-tabs">${tabs}</div>
     </div>
+    <label class="ymwp-we-nsfw">
+      <span class="ymwp-switch"><input type="checkbox" data-wensfw ${weState.hideNsfw ? 'checked' : ''}><span></span></span>
+      <span>Прятать 18+</span>
+    </label>
+    <div class="ymwp-we-info">${esc(weInfo)}${libs ? '<br><span class="ymwp-we-libs">' + libs + '</span>' : ''}</div>
+
     <div class="ymwp-we-section">
-      <div class="ymwp-we-sect-title">Мои сцены (${scenes.length})</div>
+      <div class="ymwp-we-sect-title">Мои сцены в моде (${scenes.length})</div>
       ${scenes.length ? scenes.map(sceneCard).join('') : '<div class="ymwp-we-info">Пока ничего не импортировано.</div>'}
     </div>
+
+    ${weItems.length || missingRows ? `<div class="ymwp-we-section">
+      <div class="ymwp-we-sect-title">Стоят в Wallpaper Engine (${weItems.length + (weState.missing || []).length})</div>
+      ${weItems.map(itemCard).join('')}${missingRows}
+    </div>` : ''}
+
+    ${localItems.length ? sect('Мои проекты Wallpaper Engine (локальные) (' + localItems.length + ')', localItems) : ''}
+
     <div class="ymwp-we-section">
-      <div class="ymwp-we-sect-title">В Steam Workshop — обоев: ${weState.items.length}${weState.workshopDir ? '' : ' (папка Steam не найдена)'}</div>
-      ${items.length ? items.map(itemCard).join('') : '<div class="ymwp-we-info">Нет подходящих обоев.</div>'}
+      <div class="ymwp-we-sect-title">Steam Workshop — обоев: ${workshopItems.length}${hideNsfw ? ' (18+ скрыты)' : ''}</div>
+      ${workshopItems.length ? workshopItems.map(itemCard).join('') : '<div class="ymwp-we-info">Нет подходящих обоев.</div>'}
     </div>
     <div class="ymwp-we-info ympw-we-note">
       Сцены WE рендерятся упрощённо: картинки/параллакс/частицы/звук. Шейдерные эффекты
       (blur, waterwaves, shake) и 3D-модели не поддерживаются — это ограничение движка WE.
+      Свои обои, которых нет в списке, добавляйте кнопкой «Импорт из .pkg / папки…».
     </div>`;
   setWeBody(html);
 }
