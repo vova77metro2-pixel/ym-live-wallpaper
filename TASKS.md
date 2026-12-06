@@ -378,6 +378,16 @@ Compress-Archive -Path dist\YM-LiveWallpaper-Setup-v2\* -DestinationPath dist\YM
 
 ### ГРАБЛИ УСТАНОВЩИКА (важно!)
 
+- **НИКАКИХ личных медиафайлов в установщике.** 06.12.2026 в релиз попал
+  `wallpapers\test.mp4` (личное видео) — `setup.ps1` копировал его новым
+  пользователям как «пример обоев». Пришлось **удалить ВСЕ релизы**
+  (v2.0.0–v2.1.3) и выпустить один чистый **v2.1.4**. Видео/фото/музыку в
+  публичный архив не кладём никогда.
+- Установщик собирать только скриптом:
+  `powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1`.
+  Он берёт `installer\*` (setup.ps1, uninstall.ps1, ПРОЧТИ МЕНЯ.txt, батники —
+  теперь версионируются в git), `loader\*.js`, `tools\patch.js|unpatch.js`,
+  README, `node_modules`, `node.exe` и **падает, если в сборке есть медиафайлы**.
 - В `dist\YM-LiveWallpaper-Setup-v2\` ОБЯЗАТЕЛЬНО должна быть папка `node_modules`
   (`@electron/asar`, `resedit` и их зависимости). Без неё `patch.js` падает с
   `Error: Cannot find module '@electron/asar'` — локально не видно, потому что
@@ -386,7 +396,8 @@ Compress-Archive -Path dist\YM-LiveWallpaper-Setup-v2\* -DestinationPath dist\YM
   `%TEMP%\ympkg-test`: скопировать ZIP -> Expand-Archive -> setup.ps1).
   Иначе тест проходит по случайности.
 - В ZIP должны быть: node_modules, patch.js, unpatch.js, setup.ps1, uninstall.ps1,
-  loader\*.js, node.exe, wallpapers\test.mp4, README.md, ПРОЧТИ МЕНЯ.txt, батники.
+  loader\*.js, node.exe, README.md, ПРОЧТИ МЕНЯ.txt, батники.
+  **Никаких wallpapers\*.mp4** — обои пользователь выбирает сам.
 
 ### НЕ делать
 
