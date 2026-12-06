@@ -1476,11 +1476,87 @@ function updateVisStatus(verbose) {
 }
 
 // ---------- вкладка «Сцены WE» ----------
-const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [], local: [], missing: [], we: null, libraries: [], hideNsfw: true, page: 1, pageSize: 12 };
+const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [], local: [], missing: [], we: null, libraries: [], hideNsfw: true, page: 1, pageSize: 12,
+  online: { query: '', page: 1, loading: false, error: null, items: [], total: 0, totalPages: 0, reqId: 0 } };
 
 function setWeBody(html) {
   const body = document.querySelector('.ymwp-we-body');
   if (body) body.innerHTML = html;
+}
+
+// ---------- онлайн-поиск по Мастерской Steam ----------
+async function requestOnlineSearch(query, page) {
+  const q = String(query || '').trim();
+  if (q.length < 2) {
+    weState.online = { query: '', page: 1, loading: false, error: null, items: [], total: 0, totalPages: 0, reqId: weState.online.reqId + 1 };
+    return;
+  }
+  const reqId = weState.online.reqId + 1;
+  weState.online.reqId = reqId;   // без этого guard отбрасывал собственный ответ
+  weState.online.query = q;
+  weState.online.page = Math.max(1, Number(page) || 1);
+  weState.online.loading = true;
+  weState.online.error = null;
+  renderWeResults();
+  try {
+    const inv = ipcRenderer.invoke('ymwp:we-search-online', q, weState.online.page);
+    const to = new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: 'нет ответа от Steam (25 с)' }), 25000));
+    const res = await Promise.race([inv, to]);
+    if (reqId !== weState.online.reqId) return; // пришёл устаревший ответ
+    if (!res || !res.ok) {
+      weState.online.loading = false;
+      weState.online.error = (res && res.error) || 'не удалось получить ответ Steam';
+      weState.online.items = [];
+    } else {
+      weState.online.loading = false;
+      weState.online.items = res.items || [];
+      weState.online.total = res.total || 0;
+      weState.online.totalPages = res.totalPages || 0;
+      weState.online.page = res.page || weState.online.page;
+      weState.online.query = res.query || q;
+    }
+  } catch (e) {
+    if (reqId !== weState.online.reqId) return;
+    weState.online.loading = false;
+    weState.online.error = e.message;
+  }
+  try {
+    renderWeResults();
+  } catch (err) {
+    logstep('online render FAILED: ' + (err && err.stack || err));
+    weState.online.loading = false;
+    weState.online.error = 'ошибка отображения результатов: ' + err.message;
+    try { renderWeResults(); } catch (e2) {
+      logstep('online render FAILED 2: ' + (e2 && e2.stack || e2));
+    }
+  }
+}
+
+function onlineCard(it) {
+  const localItem = (weState.items || []).find((x) => x.id === it.id)
+    || (weState.local || []).find((x) => x.id === it.id);
+  const thumb = it.preview
+    ? `<img class="ymwp-thumb" src="${esc(it.preview)}" alt="" referrerpolicy="no-referrer" loading="lazy">`
+    : '<div class="ymwp-thumb ympw-thumb-empty">WS</div>';
+  const kind = it.type === 'scene' ? 'Сцена' : it.type === 'video' ? 'Видео' : it.type === 'web' ? 'Web' : 'Проект';
+  const subs = it.subs ? ' · подписок: ' + (it.subs > 999 ? Math.round(it.subs / 1000) + 'k' : it.subs) : '';
+  const badges = [
+    `<span class="ymwp-badge">${kind}</span>`,
+    it.nsfw ? '<span class="ymwp-badge is-nsfw">18+</span>' : '',
+    '<span class="ymwp-badge">из Мастерской</span>',
+    localItem ? '<span class="ymwp-badge is-on">уже скачано</span>' : ''
+  ].filter(Boolean).join(' ');
+  const action = localItem
+    ? `<button class="ymwp-mini is-primary" data-we="install:${esc(it.id)}">Установить</button>`
+    : `<button class="ymwp-mini is-primary" data-we="steam:${esc(it.id)}">Открыть в Steam</button>`;
+  return `<div class="ymwp-we-card">
+    ${thumb}
+    <div class="ymwp-we-meta">
+      <div class="ymwp-we-title">${esc(it.title || it.id)}</div>
+      <div class="ymwp-we-sub">${badges}${esc(subs)}</div>
+    </div>
+    <div class="ymwp-we-actions">${action}</div>
+  </div>`;
 }
 
 async function loadWePanel(force) {
@@ -1688,6 +1764,7 @@ function renderWeShell() {
       <input type="text" class="ymwp-search-input" data-weinput placeholder="Поиск как в WE: например ricardo…"
              value="${esc(weState.filter)}" autocomplete="off" spellcheck="false">
       <div class="ymwp-we-tabs">${weTabsHtml()}</div>
+      <button class="ymwp-mini" data-we="osearch">Искать в Мастерской Steam</button>
     </div>
     <label class="ymwp-we-nsfw">
       <span class="ymwp-switch"><input type="checkbox" data-wensfw ${weState.hideNsfw ? 'checked' : ''}><span></span></span>
@@ -1725,7 +1802,7 @@ function renderWeResults() {
   });
 
   if (searching) {
-    // режим поиска: общий список результатов
+    // режим поиска: сначала результаты из Мастерской Steam (онлайн), затем локальные
     pushSection('Мои сцены в моде', f.scenes.map(toItem));
     pushSection('Стоят в Wallpaper Engine', f.weItems);
     pushSection('Мои проекты Wallpaper Engine', f.localItems);
@@ -1831,7 +1908,62 @@ function renderWeResults() {
       ? `data-we="page:${weState.page + 1}">›</button>`
       : '<button class="ymwp-page" disabled>›</button>');
   }
-  box.innerHTML = html;
+  // ---------- блок онлайн-результатов из Мастерской Steam ----------
+  let onlineHtml = '';
+  if (searching) {
+    const ol = weState.online || {};
+    const sameQuery = String(ol.query || '').toLowerCase() === f.qRaw.toLowerCase();
+    if (ol.loading && sameQuery) {
+      onlineHtml = '<div class="ymwp-we-section"><div class="ymwp-we-sect-title">Мастерская Steam — онлайн-поиск</div>' +
+        '<div class="ymwp-we-info">Ищу в Мастерской Steam…</div></div>';
+    } else if (sameQuery && ol.error) {
+      onlineHtml = '<div class="ymwp-we-section"><div class="ymwp-we-sect-title">Мастерская Steam — онлайн-поиск</div>' +
+        '<div class="ymwp-we-info">Не удалось найти в онлайн-Мастерской: ' + esc(ol.error) +
+        '<br><span class="ymwp-we-libs">Проверь интернет/VPN — steamcommunity.com должен открываться.</span></div></div>';
+    } else if (sameQuery && (ol.items || []).length) {
+      const vis = (ol.items || []).filter((i) => !(weState.hideNsfw && i.nsfw));
+      const hidden = (ol.items || []).length - vis.length;
+      const olPages = ol.totalPages || 1;
+      const page = ol.page || 1;
+      const obtn = (p, label, active) =>
+        '<button class="ymwp-page' + (active ? ' is-active' : '') + '" data-we="opage:' + p + '">' + label + '</button>';
+      let opager = '';
+      if (olPages > 1) {
+        const nums = [];
+        if (olPages <= 9) { for (let p = 1; p <= olPages; p++) nums.push(p); }
+        else {
+          nums.push(1);
+          const s1 = Math.max(2, page - 1), e1 = Math.min(olPages - 1, page + 1);
+          if (s1 > 3) nums.push('…');
+          for (let p = s1; p <= e1; p++) nums.push(p);
+          if (e1 < olPages - 2) nums.push('…');
+          nums.push(olPages);
+        }
+        opager = '<div class="ymwp-pager">' +
+          (page > 1 ? obtn(page - 1, '‹', false) : '<button class="ymwp-page" disabled>‹</button>') +
+          nums.map((p) => p === '…' ? '<span class="ymwp-page-sep">…</span>' : obtn(p, String(p), p === page)).join('') +
+          (page < olPages ? obtn(page + 1, '›', false) : '<button class="ymwp-page" disabled>›</button>') +
+          '<span class="ymwp-pager-info">стр. ' + page + ' из ' + olPages + ' · ' + ol.total + ' шт. в Мастерской</span></div>';
+      }
+      onlineHtml = '<div class="ymwp-we-section">' +
+        '<div class="ymwp-we-sect-title">Мастерская Steam — онлайн-поиск' +
+        (ol.total ? ' (найдено ' + ol.total + ')' : '') + '</div>' +
+        '<div class="ymwp-we-info">Это ещё не скачано. Нажми «Открыть в Steam» → подпишись там,' +
+        ' потом «Найти обои Wallpaper Engine» — появятся в локальном списке.</div>' +
+        (weState.hideNsfw && hidden > 0
+          ? '<div class="ymwp-we-hidden18">Ещё ' + hidden + ' шт. на этой странице скрыто фильтром «Прятать 18+». ' +
+            '<button class="ymwp-mini" data-we="show18">Показать</button></div>'
+          : '') +
+        (vis.length ? vis.map(onlineCard).join('')
+          : '<div class="ymwp-we-info">Все результаты на этой странице скрыты фильтром 18+.</div>') +
+        opager + '</div>';
+    } else if (sameQuery && !ol.loading) {
+      onlineHtml = '<div class="ymwp-we-section"><div class="ymwp-we-sect-title">Мастерская Steam — онлайн-поиск</div>' +
+        '<div class="ymwp-we-info">В Мастерской по запросу «' + esc(f.qRaw) + '» ничего не найдено.</div></div>';
+    }
+  }
+
+  box.innerHTML = onlineHtml + html;
 }
 
 // карточка сцены, уже импортированной в мод
@@ -1868,8 +2000,28 @@ async function handleWeAction(action, el) {
   const cmd = idx < 0 ? action : action.slice(0, idx);
   const arg = idx < 0 ? '' : action.slice(idx + 1);
 
-  if (cmd === 'refresh') { loadWePanel(true); return; }
+  if (cmd === 'refresh') {
+    loadWePanel(true);
+    if ((weState.filter || '').trim().length >= 2) requestOnlineSearch(weState.filter, 1);
+    return;
+  }
   if (cmd === 'tab') { weState.tab = arg; weState.page = 1; renderWeShell(); renderWeResults(); return; }
+  if (cmd === 'osearch') {
+    const q = (weState.filter || '').trim();
+    if (q.length < 2) { showToast('Введите хотя бы 2 буквы'); return; }
+    requestOnlineSearch(q, 1);
+    return;
+  }
+  if (cmd === 'opage') {
+    requestOnlineSearch(weState.online.query || weState.filter, Number(arg) || 1);
+    return;
+  }
+  if (cmd === 'steam') {
+    const res = await ipcRenderer.invoke('ymwp:we-open-steam', arg);
+    if (res && res.ok) showToast('Открыл обои в Steam — подпишись, потом обнови список');
+    else showToast('Не удалось открыть Steam: ' + ((res && res.error) || ''));
+    return;
+  }
   if (cmd === 'show18') {
     weState.hideNsfw = false;
     weState.page = 1;
@@ -1922,20 +2074,37 @@ async function handleWeAction(action, el) {
 
 // поиск в списке обоев (делегированный ввод)
 let weSearchTimer = 0;
+let weOnlineTimer = 0;
 document.addEventListener('input', (e) => {
   const el = e.target;
   if (!el || !el.hasAttribute || !el.hasAttribute('data-weinput')) return;
   weState.filter = el.value || '';
   weState.page = 1;
   clearTimeout(weSearchTimer);
+  clearTimeout(weOnlineTimer);
   weSearchTimer = setTimeout(() => { renderWeResults(); }, 120);
+  // онлайн-поиск запускаем по кнопке «Искать в Мастерской Steam» или Enter,
+  // чтобы не долбить Steam на каждую букву
+  weOnlineTimer = setTimeout(() => {
+    const q = (el.value || '').trim();
+    if (!q && weState.online.query) {
+      weState.online = { query: '', page: 1, loading: false, error: null, items: [], total: 0, totalPages: 0, reqId: weState.online.reqId + 1 };
+      renderWeResults();
+    }
+  }, 250);
 }, true);
 
 // Enter в поиске — сразу применить
 document.addEventListener('keydown', (e) => {
   const el = e.target;
   if (!el || !el.hasAttribute || !el.hasAttribute('data-weinput')) return;
-  if (e.key === 'Enter') { clearTimeout(weSearchTimer); renderWeResults(); }
+  if (e.key === 'Enter') {
+    clearTimeout(weSearchTimer);
+    clearTimeout(weOnlineTimer);
+    renderWeResults();
+    const q = (el.value || '').trim();
+    if (q.length >= 2) requestOnlineSearch(q, 1);
+  }
 }, true);
 
 

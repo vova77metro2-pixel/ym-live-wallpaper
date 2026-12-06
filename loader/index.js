@@ -18,6 +18,7 @@ const fs = require('fs');
 const electron = require('electron');
 const { pathToFileURL } = require('url');
 const weimport = require('./weimport');
+const wesearch = require('./wesearch');
 
 const { app, ipcMain, protocol, net, dialog } = electron;
 const OriginalBrowserWindow = electron.BrowserWindow;
@@ -394,6 +395,37 @@ app.whenReady().then(() => {
   });
 
   // ---------- Wallpaper Engine: список и импорт ----------
+  // Онлайн-поиск по Мастерской Steam (ничего не скачивает — только показывает)
+  ipcMain.handle('ymwp:we-search-online', async (e, query, page) => {
+    try {
+      const promise = wesearch.searchWorkshopOnline(query, page);
+      const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: 'таймаут: Steam не ответил за 20 с' }), 20000));
+      const out = await Promise.race([promise, timeout]);
+      return out;
+    } catch (err) {
+      logstep('we-search-online FAILED: ' + (err && err.stack || err));
+      return { ok: false, error: err.message, items: [] };
+    }
+  });
+
+  // Открыть страницу обоев в Steam (там пользователь подписывается)
+  ipcMain.handle('ymwp:we-open-steam', async (e, id) => {
+    try {
+      const url = 'steam://url/CommunityFilePage/' + String(id).replace(/\D/g, '');
+      await electron.shell.openExternal(url);
+      return { ok: true, url };
+    } catch (err) {
+      // запасной вариант — обычный браузер
+      try {
+        await electron.shell.openExternal('https://steamcommunity.com/sharedfiles/filedetails/?id=' +
+          String(id).replace(/\D/g, ''));
+        return { ok: true, fallback: true };
+      } catch (e2) {
+        return { ok: false, error: e2.message };
+      }
+    }
+  });
+
   ipcMain.handle('ymwp:we-list', () => {
     try {
       const res = weimport.listWorkshopItems(MOD_DIR);

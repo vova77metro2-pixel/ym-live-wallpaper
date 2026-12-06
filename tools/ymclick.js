@@ -91,7 +91,7 @@ $r = New-Object Clk+RECT
 [Clk]::GetWindowRect($h, [ref]$r) | Out-Null
 $px = $r.Left + ${x}
 $py = $r.Top + ${y}
-${isType ? ('Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait(' + JSON.stringify(typeText) + ')') : isHotkey ? '[Clk]::Hotkey()' : (isScroll
+${isType ? ('Add-Type -AssemblyName System.Windows.Forms; $t=' + JSON.stringify(typeText) + '; foreach($ch in $t.ToCharArray()){ [System.Windows.Forms.SendKeys]::SendWait([string]$ch); Start-Sleep -Milliseconds 45 }') : isHotkey ? '[Clk]::Hotkey()' : (isScroll
   ? '[Clk]::Wheel($px, $py, ' + wheelDelta + ')'
   : '[Clk]::Click($px, $py, ' + (dbl ? '$true' : '$false') + ')')}
 Write-Output "OK: action at ${'$'}px,${'$'}py"
