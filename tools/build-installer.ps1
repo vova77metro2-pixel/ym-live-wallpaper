@@ -1,4 +1,4 @@
-# Сборка установщика YM Live Wallpaper.
+﻿# Сборка установщика YM Live Wallpaper.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\build-installer.ps1
 #
