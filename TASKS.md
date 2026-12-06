@@ -376,6 +376,18 @@ Compress-Archive -Path dist\YM-LiveWallpaper-Setup-v2\* -DestinationPath dist\YM
 
 ## ОГРАНИЧЕНИЯ И ГРАБЛИ
 
+### ГРАБЛИ УСТАНОВЩИКА (важно!)
+
+- В `dist\YM-LiveWallpaper-Setup-v2\` ОБЯЗАТЕЛЬНО должна быть папка `node_modules`
+  (`@electron/asar`, `resedit` и их зависимости). Без неё `patch.js` падает с
+  `Error: Cannot find module '@electron/asar'` — локально не видно, потому что
+  Node находит `node_modules` в корне репозитория, а у пользователя в `Downloads` нет.
+- Проверять установщик только из **чистой папки вне репозитория** (например
+  `%TEMP%\ympkg-test`: скопировать ZIP -> Expand-Archive -> setup.ps1).
+  Иначе тест проходит по случайности.
+- В ZIP должны быть: node_modules, patch.js, unpatch.js, setup.ps1, uninstall.ps1,
+  loader\*.js, node.exe, wallpapers\test.mp4, README.md, ПРОЧТИ МЕНЯ.txt, батники.
+
 ### НЕ делать
 
 - ❌ `pm clear`, root, прошивка, заводской сброс (это для ТВ, не тут)
