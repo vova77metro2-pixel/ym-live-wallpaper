@@ -822,6 +822,8 @@ const PANEL_CSS = `
 .ymwp-we-libs{font-size:10px;opacity:.45;line-height:1.35;word-break:break-all}
 .ymwp-badge.is-nsfw{background:rgba(255,59,48,.35)}
 .ymwp-we-card.is-missing{opacity:.55}
+.ymwp-we-hidden18{display:flex;align-items:center;gap:8px;padding:7px 10px;margin:6px 0;
+  background:rgba(255,204,0,.1);border:1px solid rgba(255,204,0,.25);border-radius:9px;font-size:11.5px}
 .ymwp-we-results{min-height:60px}
 .ymwp-pager{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:10px 2px 4px}
 .ymwp-page{min-width:28px;height:28px;padding:0 7px;border-radius:8px;border:0;cursor:pointer;
@@ -1562,12 +1564,81 @@ function itemCard(it) {
 
 // ---------- отрисовка панели WE: оболочка + постраничные результаты ----------
 
+// Нормализация строки для поиска: кириллица -> латиница + фонетические замены,
+// чтобы «рикардо» находило «Ricardo», «майнкрафт» -> «minecraft» и т.п.
+const TRANSLIT = {
+  а:'a', б:'b', в:'v', г:'g', д:'d', е:'e', ё:'e', ж:'zh', з:'z', и:'i', й:'i',
+  к:'k', л:'l', м:'m', н:'n', о:'o', п:'p', р:'r', с:'s', т:'t', у:'u', ф:'f',
+  х:'h', ц:'ts', ч:'ch', ш:'sh', щ:'sch', ъ:'', ы:'i', ь:'', э:'e', ю:'yu', я:'ya',
+  і:'i', ї:'i', є:'e', ґ:'g'
+};
+function normSearch(str) {
+  const src = String(str || '').toLowerCase();
+  let out = '';
+  for (const ch of src) out += (TRANSLIT[ch] !== undefined ? TRANSLIT[ch] : ch);
+  out = out
+    .replace(/ph/g, 'f').replace(/th/g, 't').replace(/kh/g, 'h')
+    .replace(/[cq]/g, 'k').replace(/w/g, 'v').replace(/x/g, 'ks')
+    .replace(/y/g, 'i').replace(/j/g, 'i').replace(/z/g, 's')
+    .replace(/oo/g, 'u').replace(/ee/g, 'i')
+    .replace(/(.)\1+/g, '$1')
+    .replace(/[^a-z0-9]+/g, '');
+  return out;
+}
+
+// Словарь частых запросов: «паук» -> spider и т.п. (транслитерация тут не поможет)
+const SEARCH_SYNONYMS = {
+  'паук':['spider','spiderman'], 'человек-паук':['spider'], 'спайдермен':['spiderman','spider'],
+  'майнкрафт':['minecraft'], 'фортнайт':['fortnite'], 'роблокс':['roblox'],
+  'гта':['gta'], 'дора':['dora'], 'аниме':['anime'], 'вайфу':['waifu','anime'],
+  'кот':['cat','kitty'], 'кошка':['cat','kitty'], 'собака':['dog'],
+  'машина':['car','supra','nissan'], 'тачка':['car'], 'город':['city'],
+  'лес':['forest','trees'], 'космос':['space','galaxy'], 'море':['sea','ocean'],
+  'дождь':['rain'], 'снег':['snow'], 'огонь':['fire'], 'киберпанк':['cyberpunk'],
+  'гора':['mountain'], 'горы':['mountain'], 'облака':['cloud','sky'],
+  'неон':['neon'], 'черная дыра':['blackhole','black hole'], 'дыра':['hole'],
+  'черный':['black'], 'черная':['black'], 'белый':['white'], 'красный':['red'],
+  'синий':['blue'], 'зеленый':['green'], 'золотой':['gold','golden'], 'луна':['moon'],
+  'солнце':['sun'], 'ночь':['night'], 'утро':['morning'], 'закат':['sunset'], 'зима':['winter']
+};
+function synonymVariants(token) {
+  const t = String(token || '').toLowerCase();
+  const out = [t];
+  const direct = SEARCH_SYNONYMS[t];
+  if (direct) { for (const v of direct) out.push(normSearch(v), v); }
+  for (const [ru, en] of Object.entries(SEARCH_SYNONYMS)) {
+    if (normSearch(ru) === normSearch(t)) { for (const v of en) out.push(normSearch(v), v); }
+  }
+  return out;
+}
+
+function consonantSkeleton(str) {
+  return normSearch(str).replace(/[aeiou]/g, '');
+}
+
 function weFiltered() {
-  const q = weState.filter.trim().toLowerCase();
+  const qRaw = weState.filter.trim();
+  const q = normSearch(qRaw);
+  const qWords = qRaw.toLowerCase().split(/\s+/).filter(Boolean);
+  const tokens = qWords.map(normSearch).filter(Boolean);
+  // вариант со синонимами: каждый токен заменяем на варианты, проверяем любой набор
+  const variantsPerWord = qWords.map((w) => {
+    const v = synonymVariants(w).map(normSearch).filter(Boolean);
+    return [...new Set(v)];
+  });
   const match = (it) => {
-    if (!q) return true;
-    const hay = [it.title, it.id, it.type, (it.tags || []).join(' ')].join(' ').toLowerCase();
-    return hay.includes(q);
+    if (!qRaw) return true;
+    const hayRaw = [it.title, it.id, it.type, (it.tags || []).join(' ')].join(' ').toLowerCase();
+    if (hayRaw.includes(qRaw.toLowerCase())) return true;      // прямой поиск
+    const hay = normSearch([it.title, it.id, (it.tags || []).join(' ')].join(' '));
+    if (!hay) return false;
+    if (tokens.length && tokens.every((t) => hay.includes(t))) return true;
+    if (variantsPerWord.length && variantsPerWord.every((vs) => vs.some((v) => hay.includes(v)))) return true;
+    if (hay.includes(q)) return true;
+    // последний шанс: сравнение по согласным (киберпанк -> kbrpnk = cyberpunk)
+    const qc = consonantSkeleton(qRaw);
+    if (qc.length >= 3 && consonantSkeleton(hay).includes(qc)) return true;
+    return false;
   };
   const byType = (it) => {
     if (weState.tab === 'scenes' && !/scene/i.test(it.type)) return false;
@@ -1577,15 +1648,26 @@ function weFiltered() {
   };
   const hideNsfw = weState.hideNsfw !== false;
   const ok = (it) => byType(it) && match(it) && (!hideNsfw || !it.nsfw);
+  // сколько совпадений скрыто именно фильтром 18+ (для подсказки в поиске)
+  const nsfwHidden = qRaw ? weState.items.filter((i) => byType(i) && match(i) && i.nsfw).length
+    + weState.local.filter((i) => byType(i) && match(i) && i.nsfw).length : 0;
 
   const scenes = weState.scenes.filter((x) => {
-    if (!q) return true;
-    return String(x.title || '').toLowerCase().includes(q);
+    if (!qRaw) return true;
+    const raw = String(x.title || '').toLowerCase();
+    if (raw.includes(qRaw.toLowerCase())) return true;
+    const hay = normSearch(String(x.title || '') + ' ' + String(x.id || ''));
+    if (!hay) return false;
+    if (tokens.length && tokens.every((t) => hay.includes(t))) return true;
+    if (variantsPerWord.length && variantsPerWord.every((vs) => vs.some((v) => hay.includes(v)))) return true;
+    if (hay.includes(q)) return true;
+    const qc = consonantSkeleton(qRaw);
+    return qc.length >= 3 && consonantSkeleton(hay).includes(qc);
   });
   const weItems = weState.items.filter((i) => i.inWE && ok(i));
   const localItems = weState.local.filter(ok);
   const workshopItems = weState.items.filter((i) => !i.inWE && !i.local && ok(i));
-  return { scenes, weItems, localItems, workshopItems, q };
+  return { scenes, weItems, localItems, workshopItems, q, qRaw, nsfwHidden };
 }
 
 function weTabsHtml() {
@@ -1649,8 +1731,11 @@ function renderWeResults() {
     pushSection('Мои проекты Wallpaper Engine', f.localItems);
     pushSection('Steam Workshop', f.workshopItems);
     if (!rows.length) {
-      box.innerHTML = '<div class="ymwp-we-info">По запросу «' + esc(f.q) +
-        '» ничего не найдено. Попробуй другое слово или сними фильтр «Прятать 18+».</div>';
+      box.innerHTML = '<div class="ymwp-we-info">По запросу «' + esc(f.qRaw) +
+        '» ничего не найдено.' +
+        (weState.hideNsfw && f.nsfwHidden ? ' Но есть ' + f.nsfwHidden +
+          ' совпадений, скрытых фильтром «Прятать 18+» — сними галочку, чтобы увидеть.' : '') +
+        '</div>';
       return;
     }
   } else {
@@ -1709,6 +1794,13 @@ function renderWeResults() {
     }
   }
   if (openSection) html += '</div>';
+
+  // подсказка: сколько совпадений скрыто фильтром 18+
+  const shownCards = Math.min(pageSize, Math.max(0, cards - from));
+  if (weState.hideNsfw && f.nsfwHidden > 0) {
+    html = '<div class="ymwp-we-hidden18">Ещё ' + f.nsfwHidden + ' шт. скрыто фильтром «Прятать 18+». ' +
+      '<button class="ymwp-mini" data-we="show18">Показать</button></div>' + html;
+  }
 
   // навигация по страницам
   if (pages > 1) {
@@ -1778,6 +1870,13 @@ async function handleWeAction(action, el) {
 
   if (cmd === 'refresh') { loadWePanel(true); return; }
   if (cmd === 'tab') { weState.tab = arg; weState.page = 1; renderWeShell(); renderWeResults(); return; }
+  if (cmd === 'show18') {
+    weState.hideNsfw = false;
+    weState.page = 1;
+    renderWeShell();
+    renderWeResults();
+    return;
+  }
   if (cmd === 'page') {
     weState.page = Math.max(1, Number(arg) || 1);
     renderWeResults();
