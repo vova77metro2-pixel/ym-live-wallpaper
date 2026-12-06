@@ -822,6 +822,15 @@ const PANEL_CSS = `
 .ymwp-we-libs{font-size:10px;opacity:.45;line-height:1.35;word-break:break-all}
 .ymwp-badge.is-nsfw{background:rgba(255,59,48,.35)}
 .ymwp-we-card.is-missing{opacity:.55}
+.ymwp-we-results{min-height:60px}
+.ymwp-pager{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:10px 2px 4px}
+.ymwp-page{min-width:28px;height:28px;padding:0 7px;border-radius:8px;border:0;cursor:pointer;
+  background:rgba(255,255,255,.08);color:#fff;font-size:12px;font-family:inherit}
+.ymwp-page:hover:not(:disabled){background:rgba(255,255,255,.18)}
+.ymwp-page.is-active{background:#ffcc00;color:#111;font-weight:600}
+.ymwp-page:disabled{opacity:.3;cursor:default}
+.ymwp-page-sep{opacity:.4;padding:0 2px;font-size:12px}
+.ymwp-pager-info{margin-left:auto;font-size:11px;opacity:.5;white-space:nowrap}
 /* ---------- настройки активной сцены ---------- */
 .ymwp-sp-title{font-size:12px;font-weight:600;opacity:.85;margin:12px 0 4px;
   padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.08)}
@@ -1036,7 +1045,8 @@ function mount() {
     if (spKeyC) { handleScenePropChange(el, spKeyC); return; }
     if (el.hasAttribute && el.hasAttribute('data-wensfw')) {
       weState.hideNsfw = !!el.checked;
-      renderWeList();
+      weState.page = 1;
+      renderWeResults();
       return;
     }
     const key = el.getAttribute && el.getAttribute('data-key');
@@ -1464,7 +1474,7 @@ function updateVisStatus(verbose) {
 }
 
 // ---------- вкладка «Сцены WE» ----------
-const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [], local: [], missing: [], we: null, libraries: [], hideNsfw: true };
+const weState = { loaded: false, loading: false, filter: '', tab: 'all', scenes: [], items: [], local: [], missing: [], we: null, libraries: [], hideNsfw: true, page: 1, pageSize: 12 };
 
 function setWeBody(html) {
   const body = document.querySelector('.ymwp-we-body');
@@ -1550,10 +1560,15 @@ function itemCard(it) {
   </div>`;
 }
 
-function renderWeList() {
-  const q = weState.filter.toLowerCase();
-  const match = (it) => !q ||
-    String(it.title || '').toLowerCase().includes(q) || String(it.id).includes(q);
+// ---------- отрисовка панели WE: оболочка + постраничные результаты ----------
+
+function weFiltered() {
+  const q = weState.filter.trim().toLowerCase();
+  const match = (it) => {
+    if (!q) return true;
+    const hay = [it.title, it.id, it.type, (it.tags || []).join(' ')].join(' ').toLowerCase();
+    return hay.includes(q);
+  };
   const byType = (it) => {
     if (weState.tab === 'scenes' && !/scene/i.test(it.type)) return false;
     if (weState.tab === 'videos' && !/video/i.test(it.type)) return false;
@@ -1561,70 +1576,43 @@ function renderWeList() {
     return true;
   };
   const hideNsfw = weState.hideNsfw !== false;
+  const ok = (it) => byType(it) && match(it) && (!hideNsfw || !it.nsfw);
 
-  const scenes = weState.scenes.filter((s) => !q || String(s.title || '').toLowerCase().includes(q));
+  const scenes = weState.scenes.filter((x) => {
+    if (!q) return true;
+    return String(x.title || '').toLowerCase().includes(q);
+  });
+  const weItems = weState.items.filter((i) => i.inWE && ok(i));
+  const localItems = weState.local.filter(ok);
+  const workshopItems = weState.items.filter((i) => !i.inWE && !i.local && ok(i));
+  return { scenes, weItems, localItems, workshopItems, q };
+}
 
-  // 1. Что реально стоит/стояло в Wallpaper Engine (из его config.json)
-  const weItems = weState.items.filter((i) => i.inWE && byType(i) && match(i) && (!hideNsfw || !i.nsfw));
-  // 2. Локальные проекты WE (projects\myprojects) — их нет в Workshop
-  const localItems = weState.local.filter((i) => byType(i) && match(i) && (!hideNsfw || !i.nsfw));
-  // 3. Вся подписка Steam Workshop (без тех, что уже выше)
-  const workshopItems = weState.items.filter((i) => !i.inWE && !i.local && byType(i) && match(i) && (!hideNsfw || !i.nsfw));
+function weTabsHtml() {
+  return [['all', 'Все'], ['scenes', 'Сцены'], ['videos', 'Видео'], ['web', 'Web']]
+    .map(([k, l]) => `<button class="ymwp-tab${weState.tab === k ? ' is-active' : ''}" data-we="tab:${k}">${l}</button>`)
+    .join('');
+}
 
-  const tabs = [
-    ['all', 'Все'],
-    ['scenes', 'Сцены'],
-    ['videos', 'Видео'],
-    ['web', 'Web']
-  ].map(([k, l]) => `<button class="ymwp-tab${weState.tab === k ? ' is-active' : ''}" data-we="tab:${k}">${l}</button>`).join('');
-
+// Оболочка панели: поиск, фильтры, переключатель 18+ (не перерисовывается при вводе,
+// поэтому фокус в поле поиска не теряется)
+function renderWeShell() {
   const weInfo = weState.we && weState.we.found
     ? `Wallpaper Engine найден: сейчас на мониторах ${weState.we.currentCount}, в истории ${weState.we.recentCount}`
     : 'Wallpaper Engine не найден (не установлен или не запускался) — показываю Steam Workshop';
   const libs = (weState.libraries || []).map((l) => esc(l.dir) + ' (' + l.count + ')').join('<br>');
-
-  const sect = (title, list) => `
-    <div class="ymwp-we-section">
-      <div class="ymwp-we-sect-title">${title}</div>
-      ${list.length ? list.map(itemCard).join('') : '<div class="ymwp-we-info">Пусто.</div>'}
-    </div>`;
-
-  const missingRows = (weState.missing || []).map((m) => `
-    <div class="ymwp-we-card is-missing">
-      <div class="ymwp-thumb ympw-thumb-empty">?</div>
-      <div class="ymwp-we-meta">
-        <div class="ymwp-we-title">${esc(m.title)}</div>
-        <div class="ymwp-we-sub"><span class="ymwp-badge is-off">папка обоев не найдена в библиотеках Steam</span></div>
-      </div>
-    </div>`).join('');
-
   const html = `
     <div class="ymwp-we-search">
-      <input type="text" class="ymwp-search-input" data-weinput placeholder="Поиск по названию…" value="${esc(weState.filter)}">
-      <div class="ymwp-we-tabs">${tabs}</div>
+      <input type="text" class="ymwp-search-input" data-weinput placeholder="Поиск как в WE: например ricardo…"
+             value="${esc(weState.filter)}" autocomplete="off" spellcheck="false">
+      <div class="ymwp-we-tabs">${weTabsHtml()}</div>
     </div>
     <label class="ymwp-we-nsfw">
       <span class="ymwp-switch"><input type="checkbox" data-wensfw ${weState.hideNsfw ? 'checked' : ''}><span></span></span>
       <span>Прятать 18+</span>
     </label>
     <div class="ymwp-we-info">${esc(weInfo)}${libs ? '<br><span class="ymwp-we-libs">' + libs + '</span>' : ''}</div>
-
-    <div class="ymwp-we-section">
-      <div class="ymwp-we-sect-title">Мои сцены в моде (${scenes.length})</div>
-      ${scenes.length ? scenes.map(sceneCard).join('') : '<div class="ymwp-we-info">Пока ничего не импортировано.</div>'}
-    </div>
-
-    ${weItems.length || missingRows ? `<div class="ymwp-we-section">
-      <div class="ymwp-we-sect-title">Стоят в Wallpaper Engine (${weItems.length + (weState.missing || []).length})</div>
-      ${weItems.map(itemCard).join('')}${missingRows}
-    </div>` : ''}
-
-    ${localItems.length ? sect('Мои проекты Wallpaper Engine (локальные) (' + localItems.length + ')', localItems) : ''}
-
-    <div class="ymwp-we-section">
-      <div class="ymwp-we-sect-title">Steam Workshop — обоев: ${workshopItems.length}${hideNsfw ? ' (18+ скрыты)' : ''}</div>
-      ${workshopItems.length ? workshopItems.map(itemCard).join('') : '<div class="ymwp-we-info">Нет подходящих обоев.</div>'}
-    </div>
+    <div class="ymwp-we-results" data-weresults></div>
     <div class="ymwp-we-info ympw-we-note">
       Сцены WE рендерятся упрощённо: картинки/параллакс/частицы/звук. Шейдерные эффекты
       (blur, waterwaves, shake) и 3D-модели не поддерживаются — это ограничение движка WE.
@@ -1633,13 +1621,170 @@ function renderWeList() {
   setWeBody(html);
 }
 
+// Одна страница результатов. Секции идут в порядке: мои сцены -> стоят в WE ->
+// локальные проекты -> Steam Workshop; в поиске всё смешивается в один список.
+function renderWeResults() {
+  const box = document.querySelector('[data-weresults]');
+  if (!box) return;
+  const f = weFiltered();
+  const searching = !!f.q;
+
+  // строки: заголовок секции или карточка
+  const rows = [];
+  const pushSection = (title, list) => {
+    if (!list.length) return;
+    rows.push({ sec: title });
+    for (const it of list) rows.push({ card: it });
+  };
+  const toItem = (sc) => ({
+    id: sc.id, title: sc.title, type: 'scene', scene: true, installed: false,
+    inWE: false, local: false, nsfw: false, modScene: true, preview: sc.preview,
+    stats: sc.stats
+  });
+
+  if (searching) {
+    // режим поиска: общий список результатов
+    pushSection('Мои сцены в моде', f.scenes.map(toItem));
+    pushSection('Стоят в Wallpaper Engine', f.weItems);
+    pushSection('Мои проекты Wallpaper Engine', f.localItems);
+    pushSection('Steam Workshop', f.workshopItems);
+    if (!rows.length) {
+      box.innerHTML = '<div class="ymwp-we-info">По запросу «' + esc(f.q) +
+        '» ничего не найдено. Попробуй другое слово или сними фильтр «Прятать 18+».</div>';
+      return;
+    }
+  } else {
+    pushSection('Мои сцены в моде (' + f.scenes.length + ')', f.scenes.map(toItem));
+    pushSection('Стоят в Wallpaper Engine (' + f.weItems.length + ')', f.weItems);
+    if (f.localItems.length) pushSection('Мои проекты Wallpaper Engine (' + f.localItems.length + ')', f.localItems);
+    pushSection('Steam Workshop — обоев: ' + f.workshopItems.length + (weState.hideNsfw ? ' (18+ скрыты)' : ''), f.workshopItems);
+    // «не найдено в библиотеках» показываем только в обычном режиме
+    for (const m of weState.missing || []) {
+      rows.push({ card: { id: m.id, title: m.title, type: '', missing: true } });
+    }
+    if (!rows.length) {
+      box.innerHTML = '<div class="ymwp-we-info">Список пуст. Нажми «Найти обои Wallpaper Engine» ' +
+        'или добавь обои кнопкой «Импорт из .pkg / папки…».</div>';
+      return;
+    }
+  }
+
+  // пагинация по карточкам
+  const cards = rows.filter((r) => r.card).length;
+  const pageSize = weState.pageSize || 12;
+  const pages = Math.max(1, Math.ceil(cards / pageSize));
+  if (weState.page > pages) weState.page = pages;
+  if (weState.page < 1) weState.page = 1;
+  const from = (weState.page - 1) * pageSize;
+  const to = from + pageSize;
+
+  // Рендерим только те секции, у которых на текущей странице есть карточки
+  let cardIdx = 0;
+  let html = '';
+  let openSection = false;
+  let curSec = null;
+  let secOpenFor = null;
+  for (const row of rows) {
+    if (row.sec) { curSec = row.sec; continue; }
+    const idx = cardIdx++;
+    if (idx < from || idx >= to) continue;
+    const it = row.card;
+    if (secOpenFor !== curSec) {
+      if (openSection) html += '</div>';
+      html += '<div class="ymwp-we-section"><div class="ymwp-we-sect-title">' + esc(curSec || '') + '</div>';
+      openSection = true;
+      secOpenFor = curSec;
+    }
+    if (it.missing) {
+      html += `<div class="ymwp-we-card is-missing">
+        <div class="ymwp-thumb ympw-thumb-empty">?</div>
+        <div class="ymwp-we-meta">
+          <div class="ymwp-we-title">${esc(it.title)}</div>
+          <div class="ymwp-we-sub"><span class="ymwp-badge is-off">папка обоев не найдена в библиотеках Steam</span></div>
+        </div></div>`;
+    } else if (it.modScene) {
+      html += sceneCardFrom(it);
+    } else {
+      html += itemCard(it);
+    }
+  }
+  if (openSection) html += '</div>';
+
+  // навигация по страницам
+  if (pages > 1) {
+    const btn = (p, label, active) =>
+      `<button class="ymwp-page${active ? ' is-active' : ''}" data-we="page:${p}">${label}</button>`;
+    const nums = [];
+    const addRange = (a, b) => { for (let p = a; p <= b; p++) nums.push(p); };
+    if (pages <= 9) addRange(1, pages);
+    else {
+      addRange(1, Math.min(2, pages));
+      const s1 = Math.max(2, weState.page - 1), e1 = Math.min(pages - 1, weState.page + 1);
+      if (s1 > 3) nums.push('…');
+      addRange(s1, e1);
+      if (e1 < pages - 2) nums.push('…');
+      addRange(Math.max(e1 + 1, pages - 1), pages);
+    }
+    html += `<div class="ymwp-pager">
+      ${btn(weState.page - 1, '‹', false)}
+      ${nums.map((p) => p === '…' ? '<span class="ymwp-page-sep">…</span>' : btn(p, String(p), p === weState.page)).join('')}
+      ${btn(weState.page + 1, '›', false)}
+      <span class="ymwp-pager-info">стр. ${weState.page} из ${pages} · ${cards} шт.${searching ? ' по запросу «' + esc(f.q) + '»' : ''}</span>
+    </div>`;
+    // кнопки на границах отключаем
+    html = html.replace(`data-we="page:${weState.page - 1}">‹</button>`, weState.page > 1
+      ? `data-we="page:${weState.page - 1}">‹</button>`
+      : '<button class="ymwp-page" disabled>‹</button>');
+    html = html.replace(`data-we="page:${weState.page + 1}">›</button>`, weState.page < pages
+      ? `data-we="page:${weState.page + 1}">›</button>`
+      : '<button class="ymwp-page" disabled>›</button>');
+  }
+  box.innerHTML = html;
+}
+
+// карточка сцены, уже импортированной в мод
+function sceneCardFrom(it) {
+  const st = it.stats || {};
+  const bits = [];
+  if (st.images) bits.push('картинок: ' + st.images);
+  if (st.particles) bits.push('частиц: ' + st.particles);
+  if (st.texts) bits.push('текста: ' + st.texts);
+  if (st.sounds) bits.push('звуков: ' + st.sounds);
+  const thumb = it.preview
+    ? `<img class="ymwp-thumb" src="${esc(it.preview)}" alt="">`
+    : '<div class="ymwp-thumb ympw-thumb-empty">WE</div>';
+  return `<div class="ymwp-we-card" data-card="${esc(it.id)}">
+    ${thumb}
+    <div class="ymwp-we-meta">
+      <div class="ymwp-we-title">${esc(it.title || it.id)}</div>
+      <div class="ymwp-we-sub">${esc(bits.join(' · ') || 'сцена')}</div>
+    </div>
+    <div class="ymwp-we-actions">
+      <button class="ymwp-mini is-primary" data-we="activate:${esc(it.id)}">Включить</button>
+      <button class="ymwp-mini" data-we="delete:${esc(it.id)}">Удалить</button>
+    </div>
+  </div>`;
+}
+
+function renderWeList() {
+  renderWeShell();
+  renderWeResults();
+}
+
 async function handleWeAction(action, el) {
   const idx = action.indexOf(':');
   const cmd = idx < 0 ? action : action.slice(0, idx);
   const arg = idx < 0 ? '' : action.slice(idx + 1);
 
   if (cmd === 'refresh') { loadWePanel(true); return; }
-  if (cmd === 'tab') { weState.tab = arg; renderWeList(); return; }
+  if (cmd === 'tab') { weState.tab = arg; weState.page = 1; renderWeShell(); renderWeResults(); return; }
+  if (cmd === 'page') {
+    weState.page = Math.max(1, Number(arg) || 1);
+    renderWeResults();
+    const box = document.querySelector('[data-weresults]');
+    if (box) { try { box.scrollIntoView({ block: 'nearest' }); } catch (e) {} }
+    return;
+  }
   if (cmd === 'activate') {
     const res = await ipcRenderer.invoke('ymwp:set-wallpaper', { type: 'scene', id: arg });
     if (res && res.ok) showToast('Сцена включена');
@@ -1677,13 +1822,21 @@ async function handleWeAction(action, el) {
 }
 
 // поиск в списке обоев (делегированный ввод)
+let weSearchTimer = 0;
 document.addEventListener('input', (e) => {
   const el = e.target;
   if (!el || !el.hasAttribute || !el.hasAttribute('data-weinput')) return;
   weState.filter = el.value || '';
-  renderWeList();
-  const again = document.querySelector('[data-weinput]');
-  if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+  weState.page = 1;
+  clearTimeout(weSearchTimer);
+  weSearchTimer = setTimeout(() => { renderWeResults(); }, 120);
+}, true);
+
+// Enter в поиске — сразу применить
+document.addEventListener('keydown', (e) => {
+  const el = e.target;
+  if (!el || !el.hasAttribute || !el.hasAttribute('data-weinput')) return;
+  if (e.key === 'Enter') { clearTimeout(weSearchTimer); renderWeResults(); }
 }, true);
 
 
